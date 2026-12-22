@@ -52,9 +52,13 @@ Everyone runs an updated Crosswind client with the same directory.
 ./arena --directory rooms.example.com --ca roots.pem
 ```
 
-One player clicks **Host Game** or presses **Tab** and shares the four letters.
-Friends type the code and press **Enter**. Use `--host` to skip the menu or
-`--host --server` to dedicate the machine to the match. The host needs no
+Choose **Host Dedicated Game** (**F2** or `--host-dedicated`) to start a separate
+server and join it automatically over localhost. Share the four letters
+with friends. They type the code and press **Enter**. Your client uses one
+seat and up to 15 friends can join. Closing your client ends the match.
+
+**Host Game** (**Tab** or `--host`) runs the simulation in the game process.
+Use `--host --server` to run a server independently. The host needs no
 registration key, public game port or certificate file of its own. Clients
 check the host's temporary certificate against the fingerprint supplied by
 the directory and use hole punching with relay fallback.
@@ -66,11 +70,12 @@ the directory and use hole punching with relay fallback.
   attempts per ten seconds. Friends behind one router share these limits.
 - An issued player-hosted room expires after **10 minutes empty** by default.
   The timer starts when the directory issues the code. It stops while the
-  host reports any connected remote players and starts over when the last
-  one leaves. The local host, unclaimed tickets and disconnected players'
-  reserved seats don't count. The optional `guest_idle_s` requires
-  `guest_rooms` above zero and accepts 5–86,400 seconds. Dedicated hosts
-  are exempt. The timeout works even with the dashboard disabled.
+  host reports any connected players and starts over when the last one
+  leaves. F2's loopback client counts. The in-process host, unclaimed
+  tickets and disconnected players' reserved seats don't count. The optional
+  `guest_idle_s` requires `guest_rooms` above zero and accepts 5–86,400 seconds.
+  Operator-managed rooms are exempt. The timeout works even with the
+  dashboard disabled.
 - Temporary rooms last at most 24 hours. Quitting ends the match. If the
   host loses its control connection, the directory holds the code for up to
   30 seconds for that same session. A restart clears temporary assignments.
@@ -422,6 +427,7 @@ to build both executables outside your existing checkout.
 ```sh
 cargo test --locked -- --include-ignored
 python3 -B tests/hosting.py target/release/room-directory /path/to/arena
+python3 -B tests/hosting.py target/release/room-directory /path/to/arena --dedicated
 python3 -B tests/hosting.py target/release/room-directory /path/to/arena --controls
 python3 -B tests/admin.py target/release/room-directory /path/to/arena --controls
 python3 -B tests/hosting.py target/release/room-directory /path/to/arena --outage

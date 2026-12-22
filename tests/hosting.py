@@ -1,12 +1,13 @@
 """Issue temporary rooms to ordinary Crosswind hosts and join them over real QUIC."""
 import argparse
-from contextlib import ExitStack, closing
+from contextlib import ExitStack, closing, contextmanager, suppress
 from http.client import HTTPConnection
 import json
 import os
 from pathlib import Path
 import re
 import secrets
+import signal
 import socket
 import subprocess
 import tempfile
@@ -16,7 +17,7 @@ from fieldwork import HOST, expect, stop
 from passwords import forward
 
 
-def check(directory, arena, root, stack, split, outage, full, controls=False):
+def check(directory, arena, root, stack, split, outage, full, controls=False, host_dedicated=False):
     cert = root / "directory.pem"
     subprocess.run([
         "openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
@@ -82,7 +83,8 @@ token_file = 'admin.secret'
     def join(host, code, seat, *route, seconds=6):
         child = start(*discovery, "--bot", "--duel", "--code", code.lower(), *route, "--seconds", str(seconds))
         expect(child, f"PLAYER {seat} joined")
-        expect(host, f"JOIN {seat}")
+        if host is not None:
+            expect(host, f"JOIN {seat}")
         return child
 
     def finish(child, resumes=0):
@@ -111,6 +113,64 @@ token_file = 'admin.secret'
     tcp.close()
     expect(start(directory, config), "DIRECTORY READY.*")
     verify({}, 1)
+    if host_dedicated:
+        @contextmanager
+        def launch(seconds):
+            args = [*discovery, "--host-dedicated", "--bot", "--duel", "--bind", HOST,
+                    "--capacity", "3", "--seconds", str(seconds)]
+            # A private process group lets us detect and clean up a surviving server.
+            with subprocess.Popen(args, cwd=root, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                  bufsize=0, start_new_session=True) as parent:
+                try:
+                    yield parent
+                finally:
+                    stop(parent)
+                    try:
+                        os.killpg(parent.pid, 0)
+                    except ProcessLookupError:
+                        pass
+                    else:
+                        with suppress(ProcessLookupError):
+                            os.killpg(parent.pid, signal.SIGKILL)
+                        raise AssertionError("Dedicated server survived its parent")
+
+        with launch(11) as owner:
+            code = expect(owner, r"ROOM ([A-Z]{4})")[1]
+            expect(owner, "PLAYER 1 joined")
+            state = verify({code: {1: "direct"}}, 4)
+            assert state["totals"]["issued"] == 0
+            # Only the child logs JOIN. Check all seats via the directory.
+            punched = join(None, code, 2, "--route", "punch")
+            relayed = join(None, code, 3, "--route", "relay")
+            refused("Room full", "--code", code)
+            state = verify({code: {1: "direct", 2: "punch", 3: "relay"}}, 4)
+            assert state["rooms"][0]["issued"] == state["totals"]["issued"] == 2
+            for player in (punched, relayed, owner):
+                stats = finish(player)
+                assert stats["rx"] and stats["tx"], stats
+        verify({}, 3)
+        refused("Room code not found", "--code", code)
+        print("PASS  Dedicated host joined directly, friends used two tickets and the code retired", flush=True)
+
+        with launch(60) as owner:
+            code = expect(owner, r"ROOM ([A-Z]{4})")[1]
+            expect(owner, "PLAYER 1 joined")
+            state = verify({code: {1: "direct"}}, 4)
+            admin(state, "terminate", room=state["rooms"][0]["id"])
+            out, err = owner.communicate(timeout=7)
+            assert owner.returncode and b"Room ended by administrator" in err, (out, err)
+        verify({}, 3)
+        refused("Room code not found", "--code", code)
+
+        admin(admin(), enabled=False)
+        with launch(60) as owner:
+            out, err = owner.communicate(timeout=7)
+            assert owner.returncode and b"disabled" in err.lower(), (out, err)
+            assert b"ROOM " not in out and b"PLAYER " not in out, out
+        admin(admin(), enabled=True)
+        verify({}, 3)
+        print("PASS  Administrator shutdown and disabled hosting left no server running")
+        return
     if controls:
         def guest_host():
             child = start(*discovery, "--host", "--bot", "--duel", "--seconds", "60", stderr=subprocess.PIPE)
@@ -260,10 +320,11 @@ if __name__ == "__main__":
     cases.add_argument("--full", action="store_true", help="Play with fifteen relayed guests")
     cases.add_argument("--outage", action="store_true", help="Test disconnect and resume on the shared port")
     cases.add_argument("--controls", action="store_true", help="Change live limits, expire idle rooms and end a game")
+    cases.add_argument("--dedicated", action="store_true", help="Start a local dedicated server and play in its first seat")
     args = parser.parse_args()
     if args.outage and args.split_port:
         parser.error("--outage requires the shared UDP port")
     os.umask(0o077)
     with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
         check(args.directory.resolve(), args.arena.resolve(), Path(tmp).resolve(), stack,
-              args.split_port, args.outage, args.full, args.controls)
+              args.split_port, args.outage, args.full, args.controls, args.dedicated)
