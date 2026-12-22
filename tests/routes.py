@@ -48,13 +48,19 @@ def probe_only(stack, sock, host_port):
     return dropped
 
 
-def check(directory, arena, root, stack, scenario):
-    cert, key = root / "cert.pem", root / "key.pem"
-    subprocess.run([
-        "openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
-        "-nodes", "-days", "1", "-subj", "/CN=localhost",
-        "-addext", f"subjectAltName=DNS:localhost,IP:{HOST}", "-keyout", key, "-out", cert,
-    ], check=True, timeout=10)
+def check(directory, arena, root, stack, scenario, shared):
+    # The host is both a TLS server for players and a client of a separately
+    # authenticated directory. A shared transport must preserve both identities.
+    cert, key = root / "game.pem", root / "game.key"
+    ca = root / "roots.pem"
+    for name, san in [("directory", "DNS:directory.test"), ("game", f"IP:{HOST}")]:
+        subprocess.run([
+            "openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+            "-nodes", "-days", "1", "-subj", f"/CN={name}.test",
+            "-addext", f"subjectAltName={san}", "-keyout", root / f"{name}.key",
+            "-out", root / f"{name}.pem",
+        ], check=True, timeout=10)
+    ca.write_bytes((root / "directory.pem").read_bytes() + cert.read_bytes())
 
     def reserve(kind=socket.SOCK_DGRAM, addr=HOST, port=0):
         sock = stack.enter_context(socket.socket(socket.AF_INET, kind))
@@ -62,7 +68,7 @@ def check(directory, arena, root, stack, scenario):
         return sock, sock.getsockname()[1]
 
     udp, port = reserve()
-    broker, relay_port = reserve()
+    broker, relay_port = (udp, port) if shared else reserve()
     tcp, admin_port = reserve(socket.SOCK_STREAM)
     keys = {name: secrets.token_hex(32) for name in ("admin", "pine", "lake", "pool")}
     for name, secret in keys.items():
@@ -74,8 +80,8 @@ def check(directory, arena, root, stack, scenario):
     config.write_text(f"""
 listen = '{HOST}:{port}'
 relay_port = {relay_port}
-certificate = 'cert.pem'
-private_key = 'key.pem'
+certificate = 'directory.pem'
+private_key = 'directory.key'
 [admin]
 listen = '{HOST}:{admin_port}'
 token_file = 'admin.secret'
@@ -108,7 +114,7 @@ key_file = 'pool.secret'
         return process
 
     def discovery(addr=HOST, ctrl=port):
-        return ["--ca", cert, "--directory", addr, "--directory-name", "localhost",
+        return ["--ca", ca, "--directory", addr, "--directory-name", "directory.test",
                 "--directory-port", str(ctrl)]
 
     def host(slot, name):
@@ -168,7 +174,8 @@ key_file = 'pool.secret'
             raise AssertionError((client.args, client.returncode, out))
 
     udp.close()
-    broker.close()
+    if not shared:
+        broker.close()
     tcp.close()
     expect(start(directory, config), "DIRECTORY READY.*")
     a, b, c = host(pine, "pine"), host(lake, "lake"), host(pool, "pool")
@@ -186,10 +193,11 @@ key_file = 'pool.secret'
         # Put the player behind a second loopback IP. The directory observes
         # different, non-public IPs, so no punch candidate may be disclosed.
         addr = "127.0.0.2"
-        control, ctrl = reserve(addr=addr)
-        relay, _ = reserve(addr=addr, port=relay_port)
-        forward(stack, control, port)
-        blocked = forward(stack, relay, relay_port)
+        control, ctrl = reserve(addr=addr, port=port if shared else 0)
+        blocked = forward(stack, control, port)
+        if not shared:
+            relay, _ = reserve(addr=addr, port=relay_port)
+            blocked = forward(stack, relay, relay_port)
         dropped = probe_only(stack, blocked_port, lake[1])
         player, peer = join(b, "LAKE", "auto", 15, discovery(addr, ctrl))
         assert dropped.is_set(), "Direct QUIC never reached the simulated black hole"
@@ -225,6 +233,7 @@ if __name__ == "__main__":
     parser.add_argument("arena", type=Path)
     parser.add_argument("--outage", action="store_true", help="Also test fallback/resume using 127.0.0.2")
     parser.add_argument("--full", action="store_true", help="Also relay 16 simultaneous players")
+    parser.add_argument("--shared-port", action="store_true", help="Share one UDP port for QUIC and relay")
     args = parser.parse_args()
     os.umask(0o077)
     scenarios = ["mixed"]
@@ -234,4 +243,4 @@ if __name__ == "__main__":
         scenarios.append("full")
     for scenario in scenarios:
         with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
-            check(args.directory.resolve(), args.arena.resolve(), Path(tmp).resolve(), stack, scenario)
+            check(args.directory.resolve(), args.arena.resolve(), Path(tmp).resolve(), stack, scenario, args.shared_port)

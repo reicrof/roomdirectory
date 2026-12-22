@@ -290,24 +290,33 @@ async fn main() -> Result<()> {
         );
         return Ok(());
     }
-    let endpoint = Endpoint::server(server, config.listen).context("cannot bind QUIC listener")?;
     let tasks = LocalSet::new();
+    let mut shared = None;
     if let Some(port) = config.relay_port {
         let addr = std::net::SocketAddr::new(config.listen.ip(), port);
-        let socket = tokio::net::UdpSocket::bind(addr)
-            .await
-            .context("cannot bind UDP rendezvous and relay")?;
         let relay = relay::Relay::new(port);
         dir.borrow_mut().relay = Some(relay.clone());
+        if addr == config.listen {
+            shared = Some(relay);
+        } else {
+            let socket = tokio::net::UdpSocket::bind(addr)
+                .await
+                .context("cannot bind UDP rendezvous and relay")?;
+            let directory = dir.clone();
+            tasks.spawn_local(async move {
+                if let Err(error) = relay.serve(socket).await {
+                    directory.borrow_mut().relay = None;
+                    eprintln!("UDP relay stopped ({error})");
+                }
+            });
+        }
         eprintln!("UDP rendezvous and relay on {addr}");
-        let directory = dir.clone();
-        tasks.spawn_local(async move {
-            if let Err(error) = relay.serve(socket).await {
-                directory.borrow_mut().relay = None;
-                eprintln!("UDP relay stopped ({error})");
-            }
-        });
     }
+    let endpoint = match shared {
+        Some(relay) => relay.shared_server(server, config.listen),
+        None => Endpoint::server(server, config.listen),
+    }
+    .context("cannot bind QUIC listener")?;
     if let Some(panel) = config.admin {
         let listener = tokio::net::TcpListener::bind(panel.listen)
             .await

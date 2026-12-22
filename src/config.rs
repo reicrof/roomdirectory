@@ -146,8 +146,8 @@ impl Config {
         );
         if let Some(port) = file.relay_port {
             ensure!(
-                file.listen.is_ipv4() && port >= 1024 && port != file.listen.port(),
-                "relay_port requires an IPv4 listener and a distinct UDP port of at least 1024"
+                file.listen.is_ipv4() && port >= 1024,
+                "relay_port requires an IPv4 listener and a UDP port of at least 1024"
             );
         }
         ensure!(

@@ -1,11 +1,12 @@
 //! IPv4 rendezvous for individual, directory-authorized joins. Neither a peer
 //! address nor a relay destination is ever taken from the body of a datagram.
+mod shared;
+
 use std::{
-    cell::RefCell,
     collections::HashMap,
     io,
     net::{Ipv4Addr, SocketAddr, SocketAddrV4},
-    rc::Rc,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 use subtle::ConstantTimeEq;
@@ -18,6 +19,13 @@ const SETUP: Duration = Duration::from_secs(15);
 const IDLE: Duration = Duration::from_secs(90);
 const PER_ROOM: usize = 32;
 const TOTAL: usize = 512;
+const BATCH: usize = 1024;
+
+fn batches() -> tokio::time::Interval {
+    let mut timer = tokio::time::interval(Duration::from_millis(10));
+    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    timer
+}
 
 // Token buckets start full and hold at most one second's allowance. Control
 // packets have fixed size and only spend packet credits.
@@ -153,23 +161,26 @@ struct State {
 }
 
 impl State {
+    // A QUIC short header can start with any of our tags. Only claim the
+    // datagram if the token belongs to an allocation. Invalid proofs, stale
+    // bindings and oversized relay traffic must still be discarded here.
     fn receive(
         &mut self,
         now: Instant,
         from: SocketAddrV4,
         packet: &mut [u8],
         mut send: impl FnMut(SocketAddrV4, &[u8]),
-    ) {
-        if from.port() < 1024 || !(HEADER..=MAX_PACKET).contains(&packet.len()) {
-            return;
+    ) -> bool {
+        if packet.len() < HEADER || !matches!(&packet[..4], b"FWB0" | b"FWC1" | b"FWR0" | b"FWE0") {
+            return false;
         }
         let token: &Token = packet[4..HEADER].try_into().unwrap();
         let owner = self.clients.get(token);
         let Some(pair) = self.pairs.get_mut(owner.unwrap_or(token)) else {
-            return;
+            return false;
         };
-        if pair.expired(now) {
-            return;
+        if from.port() < 1024 || packet.len() > MAX_PACKET || pair.expired(now) {
+            return true;
         }
         let [host, client] = &mut pair.sides;
         let (src, dst) = if owner.is_some() {
@@ -181,7 +192,7 @@ impl State {
             || src.endpoint().is_some_and(|addr| addr != from)
             || dst.endpoint() == Some(from)
         {
-            return;
+            return true;
         }
         // Release a completed punch or a closed client without making the
         // next wave of players wait for idle expiry. A successful direct
@@ -191,27 +202,27 @@ impl State {
                 self.pairs.remove(&host_token);
                 self.clients.remove(token);
             }
-            return;
+            return true;
         }
         if &packet[..4] == b"FWR0" {
             let Some(to) = dst.endpoint() else {
-                return;
+                return true;
             };
             if src.endpoint() != Some(from)
                 || packet.len() == HEADER
                 || !src.data.take(now, packet.len())
                 || !self.data.take(now, packet.len())
             {
-                return;
+                return true;
             }
             src.last_data = Some(now);
             packet[..4].copy_from_slice(b"FWR1");
             packet[4..HEADER].copy_from_slice(&dst.token);
             send(to, packet);
-            return;
+            return true;
         }
         if packet.len() != HEADER + 8 || !src.control.take(now, 0) || !self.control.take(now, 0) {
-            return;
+            return true;
         }
         let first_proof = match &packet[..4] {
             b"FWB0" if packet[HEADER..] == [0; 8] => {
@@ -221,22 +232,22 @@ impl State {
                         packet[HEADER..].copy_from_slice(&challenge);
                         send(from, packet);
                     }
-                    return;
+                    return true;
                 }
                 false
             }
             b"FWC1" => {
                 let Some(b) = &mut src.binding else {
-                    return;
+                    return true;
                 };
                 if b.addr != from || !bool::from(b.challenge.ct_eq(&packet[HEADER..])) {
-                    return;
+                    return true;
                 }
                 let first = !b.proven;
                 b.proven = true;
                 first
             }
-            _ => return,
+            _ => return true,
         };
         if let Some(to) = dst.endpoint() {
             send(from, &src.ready(pair.punch.then_some(to)));
@@ -246,13 +257,14 @@ impl State {
                 send(to, &dst.ready(pair.punch.then_some(from)));
             }
         }
+        true
     }
 }
 
 #[derive(Clone)]
 pub struct Relay {
     port: u16,
-    state: Rc<RefCell<State>>,
+    state: Arc<Mutex<State>>,
 }
 
 impl Relay {
@@ -260,7 +272,7 @@ impl Relay {
         let now = Instant::now();
         Self {
             port,
-            state: Rc::new(RefCell::new(State {
+            state: Arc::new(Mutex::new(State {
                 pairs: HashMap::new(),
                 clients: HashMap::new(),
                 control: Budget::new(now),
@@ -284,7 +296,7 @@ impl Relay {
             return None;
         }
         let now = Instant::now();
-        let mut state = self.state.borrow_mut();
+        let mut state = self.state.lock().unwrap();
         let State { pairs, clients, .. } = &mut *state;
         // Expiry is checked on every use. Reclaim slots here to keep scans
         // off the packet path, including under a flood of unknown tokens.
@@ -320,7 +332,7 @@ impl Relay {
     }
 
     pub fn cancel(&self, host_token: Token) {
-        let mut state = self.state.borrow_mut();
+        let mut state = self.state.lock().unwrap();
         if let Some(pair) = state.pairs.remove(&host_token) {
             state.clients.remove(&pair.sides[1].token);
         }
@@ -332,13 +344,12 @@ impl Relay {
         // recv_from participates in Tokio's cooperative scheduling. Also cap
         // receive work, including junk, at 1024 datagrams per 10 ms batch.
         // No task or per-address state is created for an unknown sender.
-        let mut batches = tokio::time::interval(Duration::from_millis(10));
-        batches.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut batches = batches();
         let mut left = 0;
         loop {
             if left == 0 {
                 batches.tick().await;
-                left = 1024;
+                left = BATCH;
             }
             left -= 1;
             let (len, from) = match socket.recv_from(&mut packet).await {
@@ -358,13 +369,16 @@ impl Relay {
                 }
                 Err(e) => return Err(e),
             };
-            self.state
-                .borrow_mut()
-                .receive(Instant::now(), from, &mut packet[..len], |to, buf| {
+            self.state.lock().unwrap().receive(
+                Instant::now(),
+                from,
+                &mut packet[..len],
+                |to, buf| {
                     // Drop UDP loss/congestion locally. Never queue behind a peer
-                    // or hold a RefCell borrow across an await.
+                    // or hold the state lock across an await.
                     let _ = socket.try_send_to(buf, SocketAddr::V4(to));
-                });
+                },
+            );
         }
     }
 }
@@ -394,7 +408,8 @@ mod tests {
     fn inject(r: &Relay, now: Instant, from: SocketAddrV4, mut packet: Vec<u8>) -> Replies {
         let mut out = Vec::new();
         r.state
-            .borrow_mut()
+            .lock()
+            .unwrap()
             .receive(now, from, &mut packet, |to, bytes| {
                 out.push((to, bytes.to_vec()));
             });
@@ -469,12 +484,12 @@ mod tests {
             inject(&r, now, OTHER, end(c));
             assert_eq!(inject(&r, now, CLIENT, data(c)).len(), 1);
             inject(&r, now, CLIENT, end(c));
-            assert!(r.state.borrow().pairs.is_empty());
-            assert!(r.state.borrow().clients.is_empty());
+            assert!(r.state.lock().unwrap().pairs.is_empty());
+            assert!(r.state.lock().unwrap().clients.is_empty());
         }
         let (_, c) = r.allocate(0, IP, IP, 1).unwrap();
         inject(&r, Instant::now(), CLIENT, end(c));
-        assert!(r.state.borrow().pairs.is_empty());
+        assert!(r.state.lock().unwrap().pairs.is_empty());
     }
 
     #[test]
@@ -497,7 +512,7 @@ mod tests {
         }
         let public_ip = Ipv4Addr::new(8, 8, 8, 8);
         let (host, _) = r.allocate(0, public_ip, public_ip, 1).unwrap();
-        assert!(r.state.borrow().pairs[&host].punch);
+        assert!(r.state.lock().unwrap().pairs[&host].punch);
         for (addr, mode) in [
             (CLIENT, 3),
             (SocketAddrV4::new(public_ip, 42002), 1),
@@ -554,6 +569,64 @@ mod tests {
     }
 
     #[test]
+    fn shared_port_keeps_quic_headers_that_look_like_relay_frames() {
+        let r = Relay::new(42001);
+        let (h, c, _) = connect(&r, 0, CLIENT, 3);
+        let mut unknown = h;
+        unknown[0] ^= 1;
+        let quic = frame(b"FWR0", unknown, &[7; 8]);
+        let relay = frame(b"FWR0", h, &[1; 8]);
+        let tail = frame(b"FWB0", unknown, &[2; 3]);
+        let mut buf = [relay.clone(), quic.clone(), relay, tail.clone()].concat();
+        let mut meta = quinn::udp::RecvMeta {
+            addr: SocketAddr::V4(HOST),
+            len: buf.len(),
+            stride: quic.len(),
+            ..Default::default()
+        };
+        buf.push(0); // Spare capacity, so the short tail is complete.
+        let mut left = 4;
+        let mut replies = Vec::new();
+        r.state
+            .lock()
+            .unwrap()
+            .filter(&mut meta, &mut buf, &mut left, |to, bytes| {
+                replies.push((to, bytes.to_vec()));
+            });
+        assert_eq!(left, 0);
+        assert_eq!(meta.stride, quic.len());
+        assert_eq!(buf[..meta.len], [quic, tail].concat());
+        assert_eq!(replies, vec![(CLIENT, frame(b"FWR1", c, &[1; 8])); 2]);
+    }
+
+    #[test]
+    fn shared_port_rejects_truncation_and_counts_each_datagram() {
+        let r = Relay::new(42001);
+        let (h, _, _) = connect(&r, 0, CLIENT, 3);
+        let mut state = r.state.lock().unwrap();
+        for (mut buf, stride, kept) in [
+            (vec![], 0, 0),
+            (data(h), 28, 0),
+            (frame(b"FWR0", h, &[0; MAX_PACKET - HEADER]), MAX_PACKET, 0),
+            (frame(b"FWR0", h, &[0; 1472 - HEADER]), 1472, 0),
+            ([vec![0; 28], bind(h), bind(h)].concat(), 28, 28),
+        ] {
+            let mut meta = quinn::udp::RecvMeta {
+                addr: SocketAddr::V4(HOST),
+                len: buf.len(),
+                stride,
+                ..Default::default()
+            };
+            let mut left = 1;
+            state.filter(&mut meta, &mut buf, &mut left, |_, _| {
+                panic!("unexpected reply")
+            });
+            assert_eq!(left, 0);
+            assert_eq!(meta.len, kept);
+        }
+    }
+
+    #[test]
     fn setup_and_live_expiry_require_two_way_data() {
         let r = Relay::new(42006);
         let (h, c, _) = connect(&r, 0, CLIENT, 3);
@@ -585,12 +658,12 @@ mod tests {
             }
         }
         assert!(r.allocate(TOTAL, IP, IP, 2).is_none());
-        for p in r.state.borrow_mut().pairs.values_mut() {
+        for p in r.state.lock().unwrap().pairs.values_mut() {
             p.created -= SETUP;
         }
         assert!(r.allocate(0, IP, IP, 2).is_some());
-        assert_eq!(r.state.borrow().pairs.len(), 1);
-        assert_eq!(r.state.borrow().clients.len(), 1);
+        assert_eq!(r.state.lock().unwrap().pairs.len(), 1);
+        assert_eq!(r.state.lock().unwrap().clients.len(), 1);
     }
 
     #[test]
@@ -615,9 +688,9 @@ mod tests {
         let later = now + Duration::from_millis(100);
         assert_eq!(inject(&r, later, HOST, big).len(), 1);
         assert_eq!(inject(&r, later, HOST, bind(pending)).len(), 1);
-        r.state.borrow_mut().data.bytes = 0.0;
+        r.state.lock().unwrap().data.bytes = 0.0;
         assert!(inject(&r, later, CLIENT, data(c)).is_empty());
-        r.state.borrow_mut().data.packets = 0.0;
+        r.state.lock().unwrap().data.packets = 0.0;
         assert!(inject(&r, later + Duration::from_micros(1), HOST, data(h)).is_empty());
         assert_eq!(
             inject(&r, later + Duration::from_millis(1), CLIENT, data(c)).len(),

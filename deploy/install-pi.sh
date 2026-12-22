@@ -87,8 +87,8 @@ if $fresh; then
 
     cat > "$stage/directory.toml" <<EOF
 listen = "0.0.0.0:42001"
-# Optional assisted IPv4 joins. See the Pi deployment guide before enabling.
-# relay_port = 42006
+# Uncomment to share the discovery socket for IPv4 hole punching and relay.
+# relay_port = 42001
 certificate = "directory.pem"
 private_key = "directory.key"
 password_dir = "$state/passwords"

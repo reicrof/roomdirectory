@@ -169,12 +169,19 @@ fn admin_requires_loopback_and_a_separate_private_token() {
 }
 
 #[test]
-fn relay_port_is_unprivileged_and_separate_from_discovery() {
+fn relay_port_is_unprivileged_and_may_share_discovery() {
     let f = Fixture::new("relay-port");
-    for port in [0, 53, 42001] {
+    for port in [0, 53, 1023] {
         f.reject(
             &format!("relay_port = {port}\n{ROOM}"),
             "relay_port requires",
+        );
+    }
+    // Both modes must get past port validation without requiring a TLS fixture.
+    for port in [42001, 42006] {
+        f.reject(
+            &format!("relay_port = {port}\n{ROOM}"),
+            "reading TLS private key",
         );
     }
 }

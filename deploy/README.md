@@ -27,8 +27,7 @@ needed on either computer.
 
 | UDP port | Destination | Purpose |
 | --- | --- | --- |
-| 42001 | Pi | RoomDirectory discovery |
-| 42006 | Pi | Optional UDP hole punching and relay |
+| 42001 | Pi | RoomDirectory discovery and optional UDP hole punching and relay |
 | 42002 | Linux | IMN0, also called PINE |
 | 42003–42005 | Linux | Optional waiting servers pool1–pool3 |
 
@@ -40,23 +39,27 @@ NAT. Confirm public access with a client outside your LAN.
 ## Optional UDP hole punching and relay
 
 On the Pi, use `sudoedit /etc/room-directory/directory.toml`. Set
-`relay_port = 42006` immediately after the top-level `listen` line, above
-`[admin]` and `[[rooms]]`. The installer leaves this off by default.
+`relay_port = 42001` immediately below `listen = "0.0.0.0:42001"`, above
+`[admin]` and `[[rooms]]`. Matching ports let discovery and relay share
+one IPv4 socket and one router rule. The installer leaves relay disabled.
+If you already use `relay_port = 42006`, you can keep that setting and
+the extra UDP 42006 rule on the router and firewall.
 
 ```sh
 sudo -u room-directory /usr/local/bin/room-directory --check /etc/room-directory/directory.toml &&
   sudo systemctl restart room-directory
 ```
 
-Allow UDP 42006 to the Pi at the router and firewall, retaining UDP 42001
-for discovery. Keep the admin port private. Add `--route auto` to both the
-Linux server and each new player. Use `--route relay` on a player to test
-forwarding. Check **Player ping** in the dashboard to see the route used.
+Keep the admin port private. Add `--route auto` to both the Linux server
+and each new player. Use `--route relay` on a player to test forwarding.
+Check **Player ping** in the dashboard to see the route used.
 
-With a Linux host on the Pi's LAN, keep Linux port forwards for direct
-play and older clients. The Pi cannot discover that host's public game port
-from a LAN packet, so an external player who misses the direct path uses
-the relay. Remote hosts seen at public IPv4 addresses can also try punching.
+When the Linux game host registers with the Pi over the LAN, the Pi
+forwards relay traffic to the host's verified LAN address. Keep Linux
+port forwards for direct play and older clients. The Pi skips punching
+if it sees a private address for either side, so a failed direct attempt
+uses the relay.
+
 The room's advertised hostname must always match its game certificate.
 A relay restart disconnects relayed players and requires a fresh join.
 
@@ -69,7 +72,7 @@ game registration. The Pi can reply without opening connections to LAN devices.
 
 | Traffic | Planned policy |
 | --- | --- |
-| Directory | Accept IPv4 UDP 42001 and optionally UDP 42006 from players and hosts. Game ports 42002–42005 stay on Linux. |
+| Directory | Accept IPv4 UDP 42001 from players and hosts. Allow UDP 42006 only if configured separately. Game ports 42002–42005 stay on Linux. |
 | Administration | Accept TCP 22 only from the reserved Linux address on the LAN interface. Keep the dashboard on `127.0.0.1:42080` behind the authenticated SSH tunnel. |
 | Replies | Allow loopback, established replies and related network errors. |
 | Maintenance | Allow required DHCP and ICMP including IPv6 neighbor discovery. Limit DNS, time sync and package updates to designated services and destinations. DDNS stays on the router. |

@@ -84,13 +84,17 @@ restrict new admissions. Existing players stay connected to the game.
 
 ## Optional UDP hole punching and relay
 
-Add `relay_port = 42006` at the top of the TOML before any tables. The
-directory binds UDP on the IPv4 address used for discovery. Expose this
-additional UDP port at the **same external port**. Use the [Pi instructions](deploy/README.md#optional-udp-hole-punching-and-relay)
-for an existing installation. Rebuild the game host and player and add
-`--route auto` to **both** commands above. The same option works with
-`--create` and a waiting server. Clients that omit the option still dial
-the advertised address directly. Assisted joins require an opted-in host.
+For a new installation, set `relay_port` to the port of the IPv4 listener.
+For example, place `relay_port = 42001` below `listen` in the TOML above.
+Discovery, hole punching and relay then share one UDP socket on the Pi.
+Forward UDP 42001 to that same port on the Pi. Existing deployments with
+`relay_port = 42006` can keep both UDP ports. Omit `relay_port` for direct
+connections only. See the [Pi instructions](deploy/README.md#optional-udp-hole-punching-and-relay).
+
+Rebuild the game host and player. Add `--route auto` to **both** commands
+above. The same option works with `--create` and a waiting server. Clients
+that omit the option still dial the advertised address directly. Assisted
+joins require an opted-in host.
 
 1. **Direct QUIC**. The client probes the advertised game port for 350 ms.
 2. **UDP hole punch**. Both game sockets prove their observed address to the
@@ -104,9 +108,9 @@ the advertised address directly. Assisted joins require an opted-in host.
 An initial QUIC timeout after a successful probe can also advance to the
 next route. The player verifies the game certificate against the configured
 room hostname on every route. Use `--route punch` on a player to skip the
-advertised endpoint or `--route relay` to require the relay. This is specific
-to Fieldwork. Both sides must reach the directory over UDP and use the same
-source IPv4 address for discovery and for their game socket's relay binding.
+advertised endpoint or `--route relay` to require the relay. Each Fieldwork
+session keeps one UDP socket for discovery, probes, play and reconnects.
+Each side must use the same source IPv4 address for discovery and relay binding.
 
 If the Pi and host share a LAN, the Pi generally sees a private host IP.
 It skips punching in that case and can relay to the host's proven LAN
@@ -323,8 +327,10 @@ to build both executables outside your existing checkout.
 
 ```sh
 cargo test --locked -- --include-ignored
-# Add --outage on Linux to simulate a partial path failure and a relay blackout.
-python3 -B tests/routes.py target/release/room-directory /path/to/arena --outage --full
+# Linux. Test a partial path failure, relay blackout and 16 players.
+python3 -B tests/routes.py target/release/room-directory /path/to/arena --shared-port --outage --full
+# Check compatibility with separate discovery and relay ports.
+python3 -B tests/routes.py target/release/room-directory /path/to/arena
 python3 tests/fieldwork.py target/release/room-directory /path/to/arena-stock /path/to/arena-named
 python3 -B tests/admin.py target/release/room-directory /path/to/arena-stock
 FW_LEGACY_ARENA=/path/to/arena-stock python3 -B tests/admin.py target/release/room-directory /path/to/arena --paths
