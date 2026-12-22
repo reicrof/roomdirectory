@@ -1,0 +1,13 @@
+# Start on loopback only. Set the Pi's interface address for remote access.
+listen = "127.0.0.1:42001"
+# Relative paths resolve beside this file.
+certificate = "directory.pem"
+private_key = "directory.key"
+
+[[rooms]]
+name = "imn0"
+alias = "PINE" # The same room for clients that accept only four letters or four digits.
+# Replace this with the game server's address and UDP port as seen by players.
+host = "game.example.com"
+port = 42000
+key_file = "imn0.secret" # A separate registration key for this server, mode 0600.

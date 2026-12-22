@@ -1,0 +1,35 @@
+[Unit]
+Description=Room directory for Fieldwork game servers
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=exec
+User=room-directory
+Group=room-directory
+StateDirectory=room-directory
+StateDirectoryMode=0700
+ExecStart=/usr/local/bin/room-directory /etc/room-directory/directory.toml
+Restart=on-failure
+RestartSec=5s
+
+UMask=0077
+LimitCORE=0
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateDevices=yes
+PrivateTmp=yes
+ProtectControlGroups=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectKernelLogs=yes
+RestrictAddressFamilies=AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+
+[Install]
+WantedBy=multi-user.target

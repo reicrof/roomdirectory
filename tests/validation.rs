@@ -1,0 +1,146 @@
+use std::{env, fs, path::PathBuf, process::Command};
+
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+const ROOM: &str = "[[rooms]]\nhost='arena.test'\nport=42000\nkey_file='a.key'\n";
+const OTHER: &str = "[[rooms]]\nhost='arena.test'\nport=42001\nkey_file='b.key'\n";
+const DUMMY: &str = "0123abcd";
+
+struct Fixture(PathBuf);
+
+impl Fixture {
+    fn new(test: &str) -> Self {
+        let path = env::temp_dir().join(format!("directory-check-{}-{test}", std::process::id()));
+        let mut dir = fs::DirBuilder::new();
+        #[cfg(unix)]
+        dir.mode(0o700);
+        dir.create(&path).unwrap();
+        let fixture = Self(path);
+        fixture.key("a.key", &DUMMY.repeat(8));
+        fixture.key("b.key", &"7654dcba".repeat(8));
+        fixture
+    }
+
+    fn key(&self, name: &str, value: &str) {
+        let path = self.0.join(name);
+        fs::write(&path, value).unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    fn reject(&self, rooms: &str, expected: &str) {
+        let header = "listen='127.0.0.1:42001'\ncertificate='cert.pem'\nprivate_key='tls.key'\n";
+        let config = self.0.join("directory.toml");
+        fs::write(&config, format!("{header}{rooms}")).unwrap();
+        let result = Command::new(env!("CARGO_BIN_EXE_room-directory"))
+            .arg("--check")
+            .arg(config)
+            .output()
+            .unwrap();
+        let error = String::from_utf8_lossy(&result.stderr);
+        let stdout = String::from_utf8_lossy(&result.stdout);
+        assert!(
+            !error.contains(DUMMY) && !stdout.contains(DUMMY),
+            "credential leaked"
+        );
+        assert!(
+            !result.status.success(),
+            "accepted config expecting {expected}"
+        );
+        assert!(error.contains(expected), "expected {expected}, got {error}");
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn invalid_or_reused_credentials() {
+    let f = Fixture::new("keys");
+    f.key("b.key", &DUMMY.repeat(8));
+    f.reject(&format!("{ROOM}{OTHER}"), "unique registration key");
+    for invalid in [DUMMY.repeat(7), format!("{}Z", &DUMMY.repeat(8)[1..])] {
+        f.key("a.key", &invalid);
+        f.reject(ROOM, "64 hexadecimal characters");
+    }
+    #[cfg(unix)]
+    {
+        f.key("a.key", &DUMMY.repeat(8));
+        fs::set_permissions(f.0.join("a.key"), fs::Permissions::from_mode(0o640)).unwrap();
+        f.reject(ROOM, "registration key must be private");
+    }
+}
+
+#[test]
+fn conflicting_destinations_and_case_insensitive_names() {
+    let f = Fixture::new("duplicates");
+    let duplicate = OTHER
+        .replace("arena.test", "ARENA.TEST")
+        .replace("42001", "42000");
+    f.reject(&format!("{ROOM}{duplicate}"), "duplicate destination");
+    let pair = format!("{ROOM}name='CHARLES'\nalias='ABCD'\n{OTHER}");
+    for fields in [
+        "name='charles'",
+        "name='aBcd'",
+        "name='other'\nalias='abcd'",
+    ] {
+        f.reject(&format!("{pair}{fields}"), "duplicate name or alias");
+    }
+}
+
+#[test]
+fn imn_reservations_require_an_explicit_name() {
+    let f = Fixture::new("reserved");
+    // Accepting an operator's name must reach key validation without needing a TLS fixture.
+    f.key("a.key", DUMMY);
+    for digit in 0..=9 {
+        let name = format!("iMn{digit}");
+        f.reject(&format!("{ROOM}name='{name}'"), "64 hexadecimal characters");
+        f.reject(
+            &format!("{ROOM}name='other'\nalias='{name}'"),
+            "alias requires",
+        );
+    }
+}
+
+#[test]
+fn invalid_hosts_and_unknown_options() {
+    let f = Fixture::new("options");
+    for host in [
+        "0.0.0.0",
+        "ff02::1",
+        "-bad.test",
+        "bad..test",
+        "game.test/path",
+    ] {
+        f.reject(&ROOM.replace("arena.test", host), "invalid destination");
+    }
+    f.reject(
+        &format!("{ROOM}name='imn0'\non_demand=true"),
+        "named and on demand",
+    );
+    f.reject(&format!("{ROOM}key='{DUMMY}'"), "invalid directory TOML");
+}
+
+#[test]
+fn stored_assignment_must_be_a_unique_generated_code() {
+    let f = Fixture::new("leases");
+    let pool = format!("{ROOM}on_demand=true\nlease_file='active.lease'\n");
+    for invalid in ["IMN0", "AB", "GAME\n", "5555", ""] {
+        fs::write(f.0.join("active.lease"), invalid).unwrap();
+        f.reject(&pool, "invalid lease");
+    }
+    fs::write(f.0.join("active.lease"), "GAME").unwrap();
+    f.reject(
+        &format!("{pool}{OTHER}name='game'"),
+        "duplicate name or alias",
+    );
+    f.reject(
+        &format!("{pool}{OTHER}on_demand=true\nlease_file='active.lease'"),
+        "duplicate lease file",
+    );
+}

@@ -1,0 +1,240 @@
+#![forbid(unsafe_code)]
+
+mod config;
+mod limit;
+mod registry;
+mod wire;
+
+use anyhow::{Context, Result, bail};
+use config::Config;
+use quinn::{Connection, Endpoint, RecvStream, SendStream, ServerConfig, TransportConfig, rustls};
+use registry::{Command, Directory, Registration, Registry};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+use std::{
+    collections::HashMap,
+    env,
+    io::{self, Write},
+    path::Path,
+    sync::Arc,
+    time::Duration,
+};
+use tokio::{
+    sync::oneshot,
+    task::{JoinSet, LocalSet},
+    time::{Instant, sleep_until, timeout},
+};
+use wire::{Error, FromHost, Request};
+
+const CONNECTIONS: usize = 48;
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+const HEARTBEAT: Duration = Duration::from_secs(8);
+
+fn transport(config: &Config) -> Result<ServerConfig> {
+    let certs = CertificateDer::pem_file_iter(&config.certificate)
+        .context("reading certificate chain")?
+        .collect::<Result<Vec<_>, _>>()?;
+    let key =
+        PrivateKeyDer::from_pem_file(&config.private_key).context("reading TLS private key")?;
+    // Fieldwork/2 uses classical TLS key exchange. Use Quinn's ring backend
+    // explicitly so the ARM64 musl build needs no platform crypto library.
+    #[expect(
+        deprecated,
+        reason = "rustls 0.23 flags ring for lacking post-quantum algorithms"
+    )]
+    let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS13])?
+    .with_no_client_auth()
+    .with_single_cert(certs, key)
+    .context("invalid certificate or private key")?;
+    tls.alpn_protocols = vec![b"fieldwork/2".to_vec()];
+    let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls)?;
+    let mut limits = TransportConfig::default();
+    limits
+        .max_concurrent_bidi_streams(1u32.into())
+        .max_concurrent_uni_streams(0u32.into())
+        .stream_receive_window(16384u32.into())
+        .receive_window(16384u32.into())
+        .send_window(16384)
+        .max_idle_timeout(Some(Duration::from_secs(10).try_into()?))
+        // Required by the v2 handshake even though directory messages all use stream zero.
+        .datagram_receive_buffer_size(Some(8192));
+    let mut server = ServerConfig::with_crypto(Arc::new(crypto));
+    server
+        .transport_config(Arc::new(limits))
+        .migration(false)
+        .max_incoming(CONNECTIONS)
+        .incoming_buffer_size(16384)
+        .incoming_buffer_size_total(512 * 1024);
+    Ok(server)
+}
+
+async fn host(reg: &mut Registration, mut tx: SendStream, mut rx: RecvStream) -> wire::Result<()> {
+    if let Some(name) = &reg.listed {
+        wire::send(&mut tx, &wire::listed(name)).await?;
+    }
+    let mut pending: HashMap<u32, oneshot::Sender<wire::Result<()>>> = HashMap::new();
+    let mut serial = 0u32;
+    let mut expiry = Instant::now() + HEARTBEAT;
+    let mut since = Instant::now();
+    let mut unsolicited = 0;
+    let mut offers = 0;
+    loop {
+        // read_exact may already have consumed part of a frame when an offer
+        // arrives. Keep polling the same read until it completes.
+        let read = wire::receive(&mut rx);
+        tokio::pin!(read);
+        let frame = loop {
+            if since.elapsed() >= Duration::from_secs(1) {
+                since = Instant::now();
+                unsolicited = 0;
+                offers = 0;
+            }
+            tokio::select! {
+                biased;
+                _ = sleep_until(expiry) => return Err(Error::Expired),
+                packet = &mut read => break packet?,
+                cmd = reg.commands.recv() => {
+                    let message = match cmd.ok_or(Error::Expired)? {
+                        Command::Announce(name) => wire::listed(&name),
+                        Command::Offer(ticket,reply) => {
+                            pending.retain(|_,tx| !tx.is_closed());
+                            if reply.is_closed() {continue;}
+                            if pending.len() >= CONNECTIONS || offers >= 64 {
+                                let _ = reply.send(Err(Error::Busy));
+                                continue;
+                            }
+                            offers += 1;
+                            serial = serial.checked_add(1).ok_or(Error::Expired)?;
+                            pending.insert(serial,reply);
+                            wire::offer(serial,&ticket)
+                        }
+                    };
+                    tokio::time::timeout_at(expiry,wire::send(&mut tx,&message)).await
+                        .map_err(|_| Error::Expired)??;
+                }
+            }
+        };
+        match wire::from_host(&frame)? {
+            FromHost::Beat => expiry = Instant::now() + HEARTBEAT,
+            FromHost::Issued(id, status) => {
+                if let Some(reply) = pending.remove(&id) {
+                    let _ = reply.send(status);
+                    continue;
+                }
+            }
+        }
+        // Never disconnect a healthy host for answering solicited offers.
+        unsolicited += 1;
+        if unsolicited > 128 {
+            return Err(Error::Busy);
+        }
+    }
+}
+
+async fn session(conn: &Connection, dir: Directory) -> wire::Result<()> {
+    let first = async {
+        let (tx, mut rx) = conn.accept_bi().await.map_err(|_| Error::Expired)?;
+        let (protocol, op) = wire::request(&wire::receive(&mut rx).await?)?;
+        Ok::<_, Error>((tx, rx, protocol, op))
+    };
+    let (mut tx, rx, protocol, op) = timeout(REQUEST_TIMEOUT, first)
+        .await
+        .map_err(|_| Error::Expired)??;
+    let route = match op {
+        Request::Register(key) => {
+            let mut reg = Registry::register(&dir, protocol, &key)?;
+            let result = host(&mut reg, tx, rx).await;
+            if matches!(conn.close_reason(), Some(quinn::ConnectionError::ApplicationClosed(reason)) if reason.error_code == 100u32.into())
+            {
+                reg.quit();
+            }
+            return result;
+        }
+        Request::Find(name) => Registry::route(&dir, protocol, Some(&name))?,
+        Request::Create => Registry::route(&dir, protocol, None)?,
+    };
+    let admit = async {
+        let result = route.admit().await?;
+        wire::send(&mut tx, &result).await
+    };
+    tokio::select! {
+        biased;
+        _ = conn.closed() => return Ok(()),
+        sent = timeout(REQUEST_TIMEOUT,admit) => sent.map_err(|_| Error::Busy)??,
+    }
+    // Closing QUIC immediately can discard RESULT before the peer has read it.
+    // The native client closes discovery as soon as it starts dialing the game.
+    let _ = timeout(REQUEST_TIMEOUT, conn.closed()).await;
+    Ok(())
+}
+
+async fn serve(endpoint: Endpoint, dir: Directory) -> Result<()> {
+    let mut attempts = limit::Attempts::default();
+    let mut jobs = JoinSet::new();
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+    println!("DIRECTORY READY {}", endpoint.local_addr()?);
+    io::stdout().flush()?;
+    loop {
+        tokio::select! {
+            _ = term.recv() => break,
+            _ = interrupt.recv() => break,
+            Some(done) = jobs.join_next(), if !jobs.is_empty() => { done?; },
+            Some(incoming) = endpoint.accept() => {
+                if !incoming.remote_address_validated() {
+                    let _ = incoming.retry();
+                    continue;
+                }
+                if jobs.len() >= CONNECTIONS || !attempts.allow(incoming.remote_address().ip(),std::time::Instant::now()) {
+                    incoming.refuse();
+                    continue;
+                }
+                let dir = dir.clone();
+                jobs.spawn_local(async move {
+                    let Ok(Ok(conn)) = timeout(REQUEST_TIMEOUT,incoming.into_future()).await else { return; };
+                    let outcome = tokio::select! {
+                        result = session(&conn,dir) => result,
+                        Ok(_) = conn.read_datagram() => Err(Error::Malformed),
+                    };
+                    if let Err(reason) = outcome {
+                        conn.close((reason as u32).into(), b"");
+                    }
+                });
+            }
+        }
+    }
+    endpoint.close(100u32.into(), b"shutdown");
+    jobs.shutdown().await;
+    let _ = timeout(Duration::from_secs(1), endpoint.wait_idle()).await;
+    Ok(())
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<()> {
+    let args: Vec<_> = env::args_os().skip(1).collect();
+    let usage = "usage: room-directory [--check] CONFIG.toml";
+    let (check, path) = match args.as_slice() {
+        [arg] if arg == "--help" || arg == "-h" => {
+            println!("{usage}");
+            return Ok(());
+        }
+        [path] => (false, path),
+        [flag, path] if flag == "--check" => (true, path),
+        _ => bail!("{usage}"),
+    };
+    let config = Config::load(Path::new(path))?;
+    let server = transport(&config)?;
+    if check {
+        println!(
+            "Configuration OK ({} hosts, IMN0 through IMN9 reserved)",
+            config.rooms.len()
+        );
+        return Ok(());
+    }
+    let endpoint = Endpoint::server(server, config.listen).context("cannot bind QUIC listener")?;
+    LocalSet::new()
+        .run_until(serve(endpoint, Registry::new(config.rooms)))
+        .await
+}

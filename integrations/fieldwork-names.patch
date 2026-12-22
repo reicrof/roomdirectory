@@ -1,0 +1,383 @@
+diff --git a/src/arena/arena.c b/src/arena/arena.c
+index 16ed93b..216178e 100644
+--- a/src/arena/arena.c
++++ b/src/arena/arena.c
+@@ -466,9 +466,10 @@ void arena_update(fw_game_t *g, bool paused)
+    uint64_t start = micros();
+    fw_net_update(a->net);
+    fw_net_stats_t stats = fw_net_stats(a->net, 0);
+-   if (stats.state == FW_NET_ONLINE && (a->options->server || a->creating) && strcmp(a->code, stats.code))
++   const char *room = fw_net_room_name(a->net);
++   if (stats.state == FW_NET_ONLINE && (a->options->server || a->creating) && strcmp(a->code, room))
+    {
+-      strcpy(a->code, stats.code);
++      strcpy(a->code, room);
+       if (a->code[0])
+       {
+          printf("ROOM %s\n", a->code);
+diff --git a/src/arena/arena.h b/src/arena/arena.h
+index 55010b6..c961449 100644
+--- a/src/arena/arena.h
++++ b/src/arena/arena.h
+@@ -80,7 +80,7 @@ typedef struct Arena
+    float yaw, pitch;
+    bool jump, fire, predicted_grounded;
+    fw_ui_canvas_t hud;
+-   char entry[5], code[5], message[96];
++   char entry[FW_NET_ROOM_MAX + 1], code[FW_NET_ROOM_MAX + 1], message[96];
+    unsigned entry_len, flash, hits, away_hits, deaths, joins, high, corrections;
+    uint64_t begin, net_us, last_state, idle_since;
+    bool stalled, creating;
+diff --git a/src/arena/main.c b/src/arena/main.c
+index 47ff7a3..8d7e694 100644
+--- a/src/arena/main.c
++++ b/src/arena/main.c
+@@ -76,7 +76,7 @@ int main(int argc, char **argv)
+          l.net.directory.name = argv[i];
+       else if (!strcmp(arg, "--directory-port"))
+          l.net.directory.port = number(argv[i], 65535);
+-      else if (!strcmp(arg, "--code"))
++      else if (!strcmp(arg, "--code") || !strcmp(arg, "--room"))
+       {
+          l.code = argv[i];
+          l.menu = false;
+@@ -128,7 +128,7 @@ int main(int argc, char **argv)
+ usage:
+    fprintf(stderr, "arena --server --cert CERT --key KEY [--bind HOST] [--capacity N] [--idle-seconds N]\n"
+                    "      [--directory HOST --ca ROOTS]\n"
+-                   "arena --ca ROOTS [--connect HOST | --directory HOST [--create | --code ABCD]] [--bot]\n"
++                   "arena --ca ROOTS [--connect HOST | --directory HOST [--create | --code NAME | --room NAME]] [--bot]\n"
+                    "Options: --port N, --seconds N, --threaded, --directory-port N, --directory-name NAME\n");
+    return 2;
+ }
+diff --git a/src/arena/view.c b/src/arena/view.c
+index 502e307..e24c37d 100644
+--- a/src/arena/view.c
++++ b/src/arena/view.c
+@@ -25,21 +25,26 @@ void arena_event(fw_game_t *g, const fw_game_event_t *e)
+       }
+       if (e->key == FW_KEY_SPACE)
+          arena_connect(g, true, NULL);
+-      else if (enter && a->entry_len == 4)
+-         arena_connect(g, false, a->entry);
++      else if (enter)
++      {
++         if (a->entry_len >= FW_NET_ROOM_MIN)
++            arena_connect(g, false, a->entry);
++         else
++            strcpy(a->message, "Enter at least 3 characters");
++      }
+       else if (e->key == FW_KEY_BACKSPACE && a->entry_len)
+       {
+          a->message[0] = 0;
+          a->entry[--a->entry_len] = 0;
+       }
+-      else if (a->entry_len < 4)
++      else
+       {
+          bool letter = e->key >= FW_KEY_A && e->key <= FW_KEY_Z;
+          if (!letter && (e->key < FW_KEY_1 || e->key > FW_KEY_0))
+             return;
+-         if (a->entry_len && letter != (a->entry[0] >= 'A'))
++         if (a->entry_len >= FW_NET_ROOM_MAX)
+          {
+-            strcpy(a->message, "Use four letters or four digits");
++            strcpy(a->message, "Room names can have up to 24 characters");
+             return;
+          }
+          a->message[0] = 0;
+@@ -129,6 +134,7 @@ void arena_overlay(fw_game_t *g, const fw_view_t *view, const fw_scene_draw_t *s
+    uint32_t white = 0xf2f4eaff, accent = 0x65ecdaff, bg = 0x09121dee;
+    char text[128];
+    fw_net_stats_t st = fw_net_stats(a->net, 0);
++   const char *room = fw_net_room_name(a->net);
+    if (!a->net || !a->tick || a->stalled || a->message[0] || st.state != FW_NET_ONLINE)
+    {
+       float left = x - 248;
+@@ -137,23 +143,24 @@ void arena_overlay(fw_game_t *g, const fw_view_t *view, const fw_scene_draw_t *s
+       fw_ui_text(u, left + 28, y - 83, FW_UI_HEADING, 32, 0, white, "CROSSWIND");
+       if (a->net && st.state == FW_NET_ONLINE && a->stalled)
+          strcpy(text, "Waiting for server state...");
+-      else if (a->net && a->creating && !st.code[0])
++      else if (a->net && a->creating && !room[0])
+          strcpy(text, "Creating room...");
+       else if (a->net)
+          snprintf(text, sizeof(text), "%s",
+                   st.state == FW_NET_RECONNECTING ? "Signal lost    /    Reconnecting..." : "Connecting...");
+       else if (a->options->net.directory.host)
+-         snprintf(text, sizeof(text), "Room code    %s", a->entry_len ? a->entry : "Type four letters or four digits");
++         snprintf(text, sizeof(text), "Room    %s", a->entry_len ? a->entry : "Type 3-24 letters or digits");
+       else
+          snprintf(text, sizeof(text), "Direct    %s   /   %u", a->options->net.endpoint.host,
+                   a->options->net.endpoint.port);
+       fw_ui_text(u, left + 28, y - 15, FW_UI_BODY, 15, 0, accent, text);
+       if (a->message[0])
+          fw_ui_text(u, left + 28, y + 12, FW_UI_BODY, 15, 0, white, a->message);
+-      else if (st.code[0])
++      else if (room[0])
+       {
+-         snprintf(text, sizeof(text), "ROOM   %s", st.code);
+-         fw_ui_text(u, left + 28, y + 12, FW_UI_HEADING, 17, 1, white, text);
++         snprintf(text, sizeof(text), "ROOM   %s", room);
++         float size = fw_ui_text_width(FW_UI_HEADING, 17, 1, text) > 440 ? 14 : 17;
++         fw_ui_text(u, left + 28, y + 12, FW_UI_HEADING, size, 1, white, text);
+       }
+       const char *hint = a->net                           ? "Esc    Leave"
+                          : a->options->net.directory.host ? "Space    Create room      Enter    Join      Esc    Quit"
+@@ -164,11 +171,11 @@ void arena_overlay(fw_game_t *g, const fw_view_t *view, const fw_scene_draw_t *s
+    const Pawn *self = NULL;
+    bool scores = fw_game_action_down(g, SCORES);
+    int row = 0;
+-   if (st.code[0])
++   if (room[0])
+    {
+-      snprintf(text, sizeof(text), "ROOM   %s", st.code);
++      snprintf(text, sizeof(text), "ROOM   %s", room);
+       float width = fw_ui_text_width(FW_UI_HEADING, 16, 1, text);
+-      float half = scores ? 135 : width * .5f + 16;
++      float half = fmaxf(scores ? 135 : 0, width * .5f + 16);
+       fw_ui_rect(u, (fw_ui_rect_t){x - half, 55, half * 2, 25}, bg);
+       fw_ui_text(u, x - width * .5f, 59, FW_UI_HEADING, 16, 1, accent, text);
+       row++;
+diff --git a/src/fieldwork/net/directory.c b/src/fieldwork/net/directory.c
+index cf7a81f..f6e48b0 100644
+--- a/src/fieldwork/net/directory.c
++++ b/src/fieldwork/net/directory.c
+@@ -2,6 +2,23 @@
+ // connection. Once admitted, the match never depends on discovery.
+ #include "session.h"
+
++bool net_room_name(char out[FW_NET_ROOM_MAX + 1], const uint8_t *raw, size_t n)
++{
++   if (n < FW_NET_ROOM_MIN || n > FW_NET_ROOM_MAX)
++      return false;
++   for (size_t i = 0; i < n; ++i)
++   {
++      uint8_t c = raw[i];
++      if (c >= 'a' && c <= 'z')
++         c -= 'a' - 'A';
++      if ((c < 'A' || c > 'Z') && (c < '0' || c > '9'))
++         return false;
++      out[i] = (char)c;
++   }
++   out[n] = 0;
++   return true;
++}
++
+ bool net_room_code(char out[5], const uint8_t raw[4])
+ {
+    if (!raw)
+@@ -44,9 +61,13 @@ bool net_admit(fw_net_t *s, const uint8_t *ticket)
+ static void listed(fw_net_t *s, unsigned type, fw_net_buffer_t w)
+ {
+    Listing *d = &s->directory;
+-   if (type == LISTED && w.size - w.pos == 4 && canonical_code(w.data + w.pos))
++   if (type == LISTED)
+    {
+-      memcpy(s->status.code, w.data + w.pos, 4);
++      char name[FW_NET_ROOM_MAX + 1];
++      size_t n = w.size - w.pos;
++      const uint8_t *raw = w.data + w.pos;
++      if (net_room_name(name, raw, n) && !memcmp(name, raw, n))
++         memcpy(d->room, name, n + 1);
+    }
+    else if (type == OFFER)
+    {
+@@ -92,7 +113,7 @@ static void resolve_room(fw_net_t *s, unsigned type, fw_net_buffer_t w)
+    memcpy(host, w.data + w.pos, n);
+    host[n] = 0;
+    if (creating)
+-      memcpy(s->status.code, code, 4);
++      memcpy(s->directory.room, code, 4);
+    memcpy(s->ticket.bytes, key, NET_SECRET);
+    s->ticket.expiry = net_ms() + 10000;
+    s->io = net_open((fw_net_endpoint_t){.host = host, .port = port}, NULL, NULL, s->directory.roots);
+@@ -121,7 +142,7 @@ void net_directory_update(fw_net_t *s)
+          if (d->request == REGISTER)
+             net_bytes(&w, d->registration, strlen(d->registration));
+          else if (d->request == FIND)
+-            net_bytes(&w, s->status.code, 4);
++            net_bytes(&w, d->room, strlen(d->room));
+          net_send(d->io, p.link, ORDERED, w);
+          d->beat = now + 2000;
+       }
+@@ -132,7 +153,7 @@ void net_directory_update(fw_net_t *s)
+             net_failed(s, p.reason);
+             return;
+          }
+-         s->status.code[0] = 0;
++         d->room[0] = 0;
+          d->link = 0;
+          d->retry = now + 2000;
+       }
+diff --git a/src/fieldwork/net/session.c b/src/fieldwork/net/session.c
+index c10d03f..98bd1af 100644
+--- a/src/fieldwork/net/session.c
++++ b/src/fieldwork/net/session.c
+@@ -482,6 +482,8 @@ fw_net_stats_t fw_net_stats(const fw_net_t *s, fw_peer_t peer)
+    if (!s)
+       return (fw_net_stats_t){.state = FW_NET_FAILED};
+    fw_net_stats_t stats = s->status;
++   if (strlen(s->directory.room) == 4)
++      memcpy(stats.code, s->directory.room, sizeof(stats.code));
+    uint32_t id = 0;
+    if (peer)
+    {
+@@ -517,14 +519,19 @@ static fw_net_t *directory_client(const fw_net_config_t *cfg, const char *code,
+    strcpy(d->roots, cfg->roots);
+    d->request = code ? FIND : CREATE_ROOM;
+    if (code)
+-      memcpy(s->status.code, code, sizeof(s->status.code));
++      strcpy(d->room, code);
+    return s;
+ }
++const char *fw_net_room_name(const fw_net_t *s)
++{
++   REQUIRE_MAIN_THREAD("");
++   return s ? s->directory.room : "";
++}
+ fw_net_t *fw_net_join(const fw_net_config_t *cfg, const char *code)
+ {
+    REQUIRE_MAIN_THREAD(NULL);
+-   char canonical[5];
+-   if (!code || strlen(code) != 4 || !net_room_code(canonical, (const uint8_t *)code))
++   char canonical[FW_NET_ROOM_MAX + 1];
++   if (!code || !net_room_name(canonical, (const uint8_t *)code, strlen(code)))
+       return NULL;
+    return directory_client(cfg, canonical, __func__);
+ }
+diff --git a/src/fieldwork/net/session.h b/src/fieldwork/net/session.h
+index eb66ab6..07dfc7c 100644
+--- a/src/fieldwork/net/session.h
++++ b/src/fieldwork/net/session.h
+@@ -70,7 +70,7 @@ typedef struct Listing
+    uint32_t link;
+    uint64_t retry, beat;
+    enum NetType request;
+-   char registration[129], roots[1024];
++   char registration[129], roots[1024], room[FW_NET_ROOM_MAX + 1];
+    Ticket tickets[TICKETS];
+ } Listing;
+ struct fw_net_t
+@@ -108,7 +108,8 @@ void net_observe_tick(fw_net_t *s, uint64_t tick, uint64_t processed, double now
+ double net_render_tick(const fw_net_t *s, unsigned ahead_ms, double now_ms);
+
+ void net_failed(fw_net_t *s, uint64_t reason);
+-// Normalize the four bytes from FIND or user input to a null-terminated code.
++bool net_room_name(char out[FW_NET_ROOM_MAX + 1], const uint8_t *raw, size_t n);
++// The stock directory still assigns four letters or four digits.
+ bool net_room_code(char out[5], const uint8_t raw[4]);
+ bool net_admit(fw_net_t *s, const uint8_t *ticket);
+ void net_directory_update(fw_net_t *s);
+diff --git a/src/fieldwork/network.h b/src/fieldwork/network.h
+index ad5a7f5..840256b 100644
+--- a/src/fieldwork/network.h
++++ b/src/fieldwork/network.h
+@@ -27,6 +27,8 @@
+ enum
+ {
+    FW_NET_PLAYERS = 16,
++   FW_NET_ROOM_MIN = 3,
++   FW_NET_ROOM_MAX = 24,
+    FW_NET_INPUT_BYTES = 128,
+    FW_NET_PAYLOAD = 1024
+ };
+@@ -106,7 +108,7 @@ typedef struct fw_net_stats_t
+    unsigned players, reconnects, queued; // Server seats include reservations. Clients report their own seat.
+    uint64_t bytes_sent, bytes_received, packets, lost;
+    float rtt_ms, jitter_ms, interpolation_ms;
+-   char code[5]; // Canonical room code, empty for direct connections or before assignment.
++   char code[5]; // Four-character codes only. Use fw_net_room_name for all lengths.
+    char reason[96];
+    fw_net_delivery_t replication; // Zero for peer zero, clients and manual snapshots.
+ } fw_net_stats_t;
+@@ -119,7 +121,9 @@ typedef struct fw_net_stats_t
+  * and permits returning players with a valid resume credential. */
+ fw_net_t *fw_net_listen(const fw_net_config_t *config);
+ fw_net_t *fw_net_connect(const fw_net_config_t *config);
+-// Join with four ASCII letters (case-insensitive) or four digits, including leading zeros.
++// Canonical room name or "". Borrowed until the next update or disconnect.
++const char *fw_net_room_name(const fw_net_t *session);
++// Join with 3..24 ASCII letters or digits, case-insensitive. Leading zeros matter.
+ fw_net_t *fw_net_join(const fw_net_config_t *config, const char *code);
+ // Ask the directory for a new room and join it as a client. Read the assigned
+ // four-letter code from fw_net_stats(session, 0).code once online.
+diff --git a/tests/net_directory.py b/tests/net_directory.py
+index 41a5627..434a2d9 100644
+--- a/tests/net_directory.py
++++ b/tests/net_directory.py
+@@ -51,8 +51,13 @@ def check(exe, directory):
+                 codes.append(code)
+             invalid = next(f'{i:04}' for i in range(3) if f'{i:04}' not in codes)
+             refused([*discovery,'--code',invalid], b'Room code not found')
++            # Valid names reach this numeric directory and miss. Invalid input fails locally.
++            for name in ('abc', 'CHARLES', 'a' * 24, *(f'imn{i}' for i in range(10))):
++                refused([*discovery, '--code', name], b'Room code not found')
++            for name in ('ab', 'a' * 25, 'bad name', 'bad!'):
++                refused([*discovery, '--code', name], b'Check room code')
+             refused(['--port','24022'], b'Admission denied')
+-            client = start([exe,'--bot',*roots,*discovery,'--code',codes[1],'--seconds','6'])
++            client = start([exe,'--bot',*roots,*discovery,'--room',codes[1],'--seconds','6'])
+             line(client, 'PLAYER')
+             line(servers[1],'JOIN')
+             refused([*discovery,'--code',codes[1]], b'Room full')
+diff --git a/tests/net_guard.c b/tests/net_guard.c
+index 44c34d3..8e737c9 100644
+--- a/tests/net_guard.c
++++ b/tests/net_guard.c
+@@ -57,7 +57,7 @@ static void reject(fw_net_t *s, fw_net_config_t cfg, const char *why)
+ // A null lookup expects CREATE_ROOM. A null assignment sends a legacy RESULT.
+ static void reply(NetIO *directory, fw_net_t *c, fw_net_config_t cfg, const char *lookup, const char *assigned)
+ {
+-   CHECK(c && !strcmp(fw_net_stats(c, 0).code, lookup ? lookup : ""));
++   CHECK(c && !strcmp(fw_net_room_name(c), lookup ? lookup : ""));
+    uint64_t end = net_ms() + 3000;
+    bool sent = false;
+    while (c->directory.io && net_ms() < end)
+@@ -73,8 +73,9 @@ static void reply(NetIO *directory, fw_net_t *c, fw_net_config_t cfg, const char
+          CHECK(fw_net_get(&request, 4) == cfg.protocol);
+          if (lookup)
+          {
+-            const uint8_t *code = fw_net_take(&request, 4);
+-            CHECK(code && !memcmp(code, lookup, 4));
++            size_t n = strlen(lookup);
++            const uint8_t *code = fw_net_take(&request, n);
++            CHECK(code && !memcmp(code, lookup, n));
+          }
+          CHECK(fw_net_done(request));
+          fw_net_buffer_t response = {.data = p.data, .size = sizeof(p.data)};
+@@ -101,7 +102,7 @@ static fw_net_t *rooms(fw_net_config_t cfg)
+    fw_net_config_t untrusted = cfg;
+    untrusted.roots = NULL;
+    CHECK(!fw_net_create_room(&untrusted) && !fw_net_join(&untrusted, "ABCD"));
+-   const char *invalid[] = {NULL, "", "000", "12345", "abc", "abcde", "0abc", "ABC1", "ab c", "XYZ!", "abc\xff"};
++   const char *invalid[] = {NULL, "", "A", "00", "1234567890123456789012345", "ab c", "XYZ!", "abc\xff"};
+    for (unsigned i = 0; i < sizeof(invalid) / sizeof(*invalid); ++i)
+       CHECK(!fw_net_join(&cfg, invalid[i]));
+    fw_net_t *c = fw_net_join(&cfg, "0012");
+@@ -112,6 +113,17 @@ static fw_net_t *rooms(fw_net_config_t cfg)
+    reply(directory, c, cfg, "ABCZ", NULL);
+    CHECK(c->io && !strcmp(fw_net_stats(c, 0).code, "ABCZ"));
+    fw_net_disconnect(c);
++   const char *names[][2] = {{"0a1", "0A1"}, {"imn0", "IMN0"}, {"cHaRlEs", "CHARLES"},
++                              {"abcdefghijklmnopqrstuv09", "ABCDEFGHIJKLMNOPQRSTUV09"}};
++   for (unsigned i = 0; i < sizeof(names) / sizeof(*names); ++i)
++   {
++      c = fw_net_join(&cfg, names[i][0]);
++      const char *name = names[i][1];
++      reply(directory, c, cfg, name, NULL);
++      CHECK(c->io && !strcmp(fw_net_room_name(c), name));
++      CHECK(!strcmp(fw_net_stats(c, 0).code, strlen(name) == 4 ? name : ""));
++      fw_net_disconnect(c);
++   }
+    c = fw_net_join(&cfg, "ABCD");
+    reply(directory, c, cfg, "ABCD", "WXYZ");
+    CHECK(!c->io && fw_net_stats(c, 0).state == FW_NET_FAILED);
+@@ -128,6 +140,7 @@ static fw_net_t *rooms(fw_net_config_t cfg)
+    }
+    c = fw_net_create_room(&cfg);
+    reply(directory, c, cfg, NULL, "ROOM");
++   CHECK(!strcmp(fw_net_room_name(c), "ROOM"));
+    CHECK(c->io && c->ticket.expiry && c->ticket.bytes[0] == 42);
+    net_close(directory);
+    return c;

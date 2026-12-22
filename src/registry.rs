@@ -1,0 +1,479 @@
+//! One slot per operator-approved destination. The registration owns its
+//! listing, while an unfinished CREATE owns only a provisional random code.
+use crate::config::{Key, Room, reserved};
+use crate::wire::{Error, Result, Ticket};
+use std::{
+    cell::RefCell,
+    collections::VecDeque,
+    fs,
+    io::Write,
+    path::Path,
+    rc::Rc,
+    time::{Duration, Instant},
+};
+use subtle::ConstantTimeEq;
+use tokio::sync::{mpsc, oneshot};
+
+pub type Directory = Rc<RefCell<Registry>>;
+
+pub enum Command {
+    Offer(Ticket, oneshot::Sender<Result<()>>),
+    Announce(String),
+}
+
+struct Online {
+    protocol: u32,
+    channel: mpsc::Sender<Command>,
+    code: Option<String>,
+    creating: bool,
+}
+
+struct Slot {
+    room: Room,
+    live: Option<Online>,
+}
+
+pub struct Registry {
+    slots: Vec<Slot>,
+    next_host: usize,
+    retired: VecDeque<(Instant, String)>,
+}
+
+pub struct Registration {
+    dir: Directory,
+    index: usize,
+    pub listed: Option<String>,
+    pub commands: mpsc::Receiver<Command>,
+}
+
+pub struct Route {
+    dir: Directory,
+    index: usize,
+    channel: mpsc::Sender<Command>,
+    creating: bool,
+}
+
+impl Registry {
+    pub fn new(rooms: Vec<Room>) -> Directory {
+        let slots = rooms
+            .into_iter()
+            .map(|room| Slot { room, live: None })
+            .collect();
+        Rc::new(RefCell::new(Self {
+            slots,
+            next_host: 0,
+            retired: VecDeque::new(),
+        }))
+    }
+
+    fn available(&self, code: &str) -> bool {
+        !reserved(code)
+            && !self.slots.iter().any(|slot| {
+                slot.room.name.as_deref() == Some(code)
+                    || slot.room.alias.as_deref() == Some(code)
+                    || slot.live.as_ref().and_then(|l| l.code.as_deref()) == Some(code)
+            })
+            && !self.retired.iter().any(|(_, old)| old == code)
+    }
+
+    fn allocate(&mut self) -> Result<String> {
+        let now = Instant::now();
+        while self.retired.front().is_some_and(|(until, _)| *until <= now) {
+            self.retired.pop_front();
+        }
+        // Always leave space to quarantine every current listing on shutdown.
+        if self.retired.len() + self.slots.len() >= 1024 {
+            return Err(Error::Busy);
+        }
+        for _ in 0..32 {
+            let mut bytes = [0u8; 4];
+            getrandom::fill(&mut bytes).map_err(|_| Error::Busy)?;
+            // Use whole multiples of 26 so every code has the same probability.
+            if bytes.iter().any(|&v| v >= 26 * 9) {
+                continue;
+            }
+            let code: String = bytes.iter().map(|v| (b'A' + v % 26) as char).collect();
+            if self.available(&code) {
+                return Ok(code);
+            }
+        }
+        Err(Error::Busy)
+    }
+
+    pub fn register(dir: &Directory, protocol: u32, key: &Key) -> Result<Registration> {
+        let mut reg = dir.borrow_mut();
+        let mut matched = None;
+        for (i, slot) in reg.slots.iter().enumerate() {
+            if bool::from(slot.room.key.ct_eq(key)) {
+                matched = Some(i);
+            }
+        }
+        let index = matched.ok_or(Error::Denied)?;
+        let slot = &reg.slots[index];
+        if slot.live.is_some() {
+            return Err(Error::Denied);
+        }
+        let code = if slot.room.lease.is_some() || slot.room.name.is_some() {
+            slot.room.name.clone()
+        } else {
+            Some(reg.allocate()?)
+        };
+        let listed = reg.slots[index].room.alias.clone().or_else(|| code.clone());
+        let (channel, commands) = mpsc::channel(crate::CONNECTIONS);
+        reg.slots[index].live = Some(Online {
+            protocol,
+            channel,
+            code,
+            creating: false,
+        });
+        Ok(Registration {
+            dir: dir.clone(),
+            index,
+            listed,
+            commands,
+        })
+    }
+
+    // A CREATE may only claim a waiting pre-registered host. No user-supplied
+    // destination, name, executable or launch arguments are accepted.
+    pub fn route(dir: &Directory, protocol: u32, name: Option<&str>) -> Result<Route> {
+        let mut reg = dir.borrow_mut();
+        let index = if let Some(name) = name {
+            reg.slots
+                .iter()
+                .position(|slot| {
+                    slot.live.as_ref().is_some_and(|live| {
+                        live.protocol == protocol
+                            && !live.creating
+                            && (live.code.as_deref() == Some(name)
+                                || slot.room.alias.as_deref() == Some(name))
+                    })
+                })
+                .ok_or(Error::NotFound)?
+        } else {
+            if !reg.slots.iter().any(|s| s.room.lease.is_some()) {
+                return Err(Error::Denied);
+            }
+            let count = reg.slots.len();
+            let index = (0..count)
+                .map(|i| (i + reg.next_host) % count)
+                .find(|&i| {
+                    let s = &reg.slots[i];
+                    s.room.lease.is_some()
+                        && s.live
+                            .as_ref()
+                            .is_some_and(|l| l.protocol == protocol && l.code.is_none())
+                })
+                .ok_or(Error::Busy)?;
+            reg.next_host = (index + 1) % count;
+            let code = reg.allocate()?;
+            let live = reg.slots[index].live.as_mut().ok_or(Error::Busy)?;
+            live.creating = true;
+            live.code = Some(code);
+            index
+        };
+        let channel = reg.slots[index]
+            .live
+            .as_ref()
+            .ok_or(Error::NotFound)?
+            .channel
+            .clone();
+        Ok(Route {
+            dir: dir.clone(),
+            index,
+            channel,
+            creating: name.is_none(),
+        })
+    }
+}
+
+// A reconnect uses the same host key as a fresh registration. Keep the
+// assignment even across a directory restart until this host explicitly quits.
+fn save_lease(path: &Path, code: &str) -> std::io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?;
+    file.write_all(code.as_bytes())?;
+    file.sync_all()?;
+    fs::File::open(
+        path.parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new(".")),
+    )?
+    .sync_all()
+}
+
+impl Registration {
+    pub fn quit(&self) {
+        let mut reg = self.dir.borrow_mut();
+        let room = &mut reg.slots[self.index].room;
+        if let Some(path) = &room.lease
+            && room.name.is_some()
+        {
+            if let Err(e) = fs::remove_file(path) {
+                eprintln!(
+                    "Could not retire assignment for host {} ({e})",
+                    self.index + 1
+                );
+            } else {
+                room.name = None;
+            }
+        }
+    }
+}
+
+impl Drop for Registration {
+    fn drop(&mut self) {
+        let mut reg = self.dir.borrow_mut();
+        let slot = &mut reg.slots[self.index];
+        let old = slot.live.take();
+        if slot.room.name.is_none()
+            && let Some(code) = old.and_then(|l| l.code)
+        {
+            reg.retired
+                .push_back((Instant::now() + Duration::from_secs(60), code));
+        }
+    }
+}
+
+impl Route {
+    pub async fn admit(mut self) -> Result<Vec<u8>> {
+        let mut ticket = [0; 32];
+        getrandom::fill(&mut ticket).map_err(|_| Error::Busy)?;
+        let (reply, response) = oneshot::channel();
+        self.channel
+            .try_send(Command::Offer(ticket, reply))
+            .map_err(|_| Error::Busy)?;
+        response.await.map_err(|_| Error::NotFound)??;
+        // A delayed answer for a previous connection must never publish a
+        // ticket against a replacement server, even with the same name.
+        let mut reg = self.dir.borrow_mut();
+        let slot = &mut reg.slots[self.index];
+        let live = slot
+            .live
+            .as_mut()
+            .filter(|l| l.channel.same_channel(&self.channel))
+            .ok_or(Error::NotFound)?;
+        let created = if self.creating {
+            let code = live.code.as_ref().ok_or(Error::Busy)?;
+            let announce = self.channel.try_reserve().map_err(|_| Error::Busy)?;
+            let path = slot.room.lease.as_ref().ok_or(Error::Busy)?;
+            save_lease(path, code).map_err(|e| {
+                eprintln!(
+                    "Could not save assignment for host {} ({e})",
+                    self.index + 1
+                );
+                Error::Busy
+            })?;
+            // Persist before exposing an invite. Even if the creator loses
+            // the reply, the host can recover the code from its listing.
+            slot.room.name = Some(code.clone());
+            announce.send(Command::Announce(code.clone()));
+            live.creating = false;
+            self.creating = false;
+            Some(code.as_str())
+        } else {
+            None
+        };
+        Ok(crate::wire::destination(
+            created,
+            slot.room.port,
+            &ticket,
+            &slot.room.host,
+        ))
+    }
+}
+
+impl Drop for Route {
+    fn drop(&mut self) {
+        // Timeout, failed ISSUED or a disconnected creator before admission.
+        if self.creating
+            && let Some(live) = self.dir.borrow_mut().slots[self.index].live.as_mut()
+            && live.channel.same_channel(&self.channel)
+        {
+            live.creating = false;
+            live.code = None;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn room(key: u8, name: Option<&str>) -> Room {
+        Room {
+            name: name.map(str::to_owned),
+            alias: None,
+            key: [key; 64],
+            host: "game.example".into(),
+            port: 42000 + u16::from(key),
+            lease: None,
+        }
+    }
+
+    fn pool(key: u8) -> Room {
+        let mut r = room(key, None);
+        r.lease = Some(
+            std::env::temp_dir().join(format!("room-directory-{}-{key}.lease", std::process::id())),
+        );
+        r
+    }
+
+    #[test]
+    fn only_owner_can_register_and_reclaim_reserved_name() {
+        let mut fixed = room(1, Some("IMN0"));
+        fixed.alias = Some("PINE".into());
+        let dir = Registry::new(vec![fixed, room(2, None)]);
+        let unrelated = Registry::register(&dir, 77, &[2; 64]).unwrap();
+        assert!(
+            unrelated
+                .listed
+                .as_ref()
+                .unwrap()
+                .bytes()
+                .all(|c| c.is_ascii_uppercase())
+        );
+        for digit in 0..10 {
+            let name = format!("IMN{digit}");
+            assert!(!dir.borrow().available(&name));
+            assert!(matches!(
+                Registry::route(&dir, 77, Some(&name)),
+                Err(Error::NotFound)
+            ));
+        }
+        assert!(!dir.borrow().available("PINE"));
+        assert!(matches!(
+            Registry::register(&dir, 77, &[3; 64]),
+            Err(Error::Denied)
+        ));
+        let owner = Registry::register(&dir, 77, &[1; 64]).unwrap();
+        assert!(matches!(
+            Registry::register(&dir, 77, &[1; 64]),
+            Err(Error::Denied)
+        ));
+        assert_eq!(owner.listed.as_deref(), Some("PINE"));
+        assert!(Registry::route(&dir, 77, Some("IMN0")).is_ok());
+        assert!(Registry::route(&dir, 77, Some("PINE")).is_ok());
+        assert!(matches!(
+            Registry::route(&dir, 78, Some("IMN0")),
+            Err(Error::NotFound)
+        ));
+        assert!(matches!(
+            Registry::route(&dir, 77, None),
+            Err(Error::Denied)
+        ));
+        drop(owner);
+        assert!(Registry::route(&dir, 77, Some("IMN0")).is_err());
+        let back = Registry::register(&dir, 77, &[1; 64]).unwrap();
+        assert_eq!(back.listed.as_deref(), Some("PINE"));
+    }
+
+    #[test]
+    fn retired_invites_cannot_be_reused_immediately() {
+        let dir = Registry::new(vec![room(1, None)]);
+        let reg = Registry::register(&dir, 1, &[1; 64]).unwrap();
+        let code = reg.listed.clone().unwrap();
+        drop(reg);
+        assert!(!dir.borrow().available(&code));
+        assert!(Registry::route(&dir, 1, Some(&code)).is_err());
+        dir.borrow_mut().retired[0].0 = Instant::now();
+        let _ = dir.borrow_mut().allocate().unwrap();
+        assert!(dir.borrow().available(&code));
+    }
+
+    #[tokio::test]
+    async fn only_an_acknowledged_ticket_reaches_the_right_server() {
+        let dir = Registry::new(vec![room(1, Some("IMN7"))]);
+        let mut reg = Registry::register(&dir, 7, &[1; 64]).unwrap();
+        let mut previous = None;
+        for status in [Err(Error::Locked), Err(Error::Full), Ok(()), Ok(())] {
+            let route = Registry::route(&dir, 7, Some("IMN7")).unwrap();
+            let (reply, ticket) = tokio::join!(route.admit(), async {
+                let Some(Command::Offer(ticket, ack)) = reg.commands.recv().await else {
+                    panic!()
+                };
+                ack.send(status).unwrap();
+                ticket
+            });
+            assert_ne!(previous, Some(ticket));
+            previous = Some(ticket);
+            assert_eq!(
+                reply,
+                status.map(|_| crate::wire::destination(None, 42001, &ticket, "game.example"))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn late_reply_cannot_publish_for_replacement() {
+        let dir = Registry::new(vec![room(1, Some("IMN1"))]);
+        let mut old = Registry::register(&dir, 2, &[1; 64]).unwrap();
+        let route = Registry::route(&dir, 2, Some("IMN1")).unwrap();
+        let (reply, _replacement) = tokio::join!(route.admit(), async {
+            let Some(Command::Offer(_, ack)) = old.commands.recv().await else {
+                panic!()
+            };
+            drop(old);
+            let replacement = Registry::register(&dir, 2, &[1; 64]).unwrap();
+            ack.send(Ok(())).unwrap();
+            replacement
+        });
+        assert_eq!(reply, Err(Error::NotFound));
+    }
+
+    #[tokio::test]
+    async fn failed_create_releases_pending_slot_and_rotates() {
+        let dir = Registry::new(vec![pool(1), pool(2)]);
+        let mut first = Registry::register(&dir, 7, &[1; 64]).unwrap();
+        let _other = Registry::register(&dir, 7, &[2; 64]).unwrap();
+        let route = Registry::route(&dir, 7, None).unwrap();
+        let (reply, ()) = tokio::join!(route.admit(), async {
+            let Some(Command::Offer(_, ack)) = first.commands.recv().await else {
+                panic!()
+            };
+            ack.send(Err(Error::Locked)).unwrap();
+        });
+        assert_eq!(reply, Err(Error::Locked));
+        let next = Registry::route(&dir, 7, None).unwrap();
+        assert_eq!(next.index, 1);
+        let retry = Registry::route(&dir, 7, None).unwrap();
+        assert_eq!(retry.index, 0);
+        assert!(matches!(Registry::route(&dir, 7, None), Err(Error::Busy)));
+        drop(retry);
+        assert!(Registry::route(&dir, 7, None).is_ok());
+    }
+
+    #[tokio::test]
+    async fn creation_survives_disconnect_until_explicit_quit() {
+        let dir = Registry::new(vec![pool(9)]);
+        let mut first = Registry::register(&dir, 7, &[9; 64]).unwrap();
+        let route = Registry::route(&dir, 7, None).unwrap();
+        let (reply, ()) = tokio::join!(route.admit(), async {
+            let Some(Command::Offer(_, ack)) = first.commands.recv().await else {
+                panic!()
+            };
+            ack.send(Ok(())).unwrap();
+        });
+        let Some(Command::Announce(code)) = first.commands.recv().await else {
+            panic!()
+        };
+        assert_eq!(&reply.unwrap()[..5], &[&[19][..], code.as_bytes()].concat());
+        let path = dir.borrow().slots[0].room.lease.clone().unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), code);
+        drop(first);
+        let back = Registry::register(&dir, 7, &[9; 64]).unwrap();
+        assert_eq!(back.listed.as_deref(), Some(&*code));
+        assert!(matches!(Registry::route(&dir, 7, None), Err(Error::Busy)));
+        back.quit();
+        drop(back);
+        assert!(!path.exists());
+        let again = Registry::register(&dir, 7, &[9; 64]).unwrap();
+        assert!(again.listed.is_none());
+        assert!(!dir.borrow().available(&code));
+        assert!(Registry::route(&dir, 7, None).is_ok());
+    }
+}

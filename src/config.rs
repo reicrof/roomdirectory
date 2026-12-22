@@ -1,0 +1,224 @@
+//! Only the operator can bind a name to a server destination and a registration key.
+use anyhow::{Context, Result, ensure};
+use serde::Deserialize;
+use std::{
+    collections::HashSet,
+    fs,
+    net::{IpAddr, SocketAddr},
+    path::{Path, PathBuf},
+};
+
+pub const MAX_ROOMS: usize = 16;
+pub const KEY_LEN: usize = 64;
+pub type Key = [u8; KEY_LEN];
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct File {
+    listen: SocketAddr,
+    certificate: PathBuf,
+    private_key: PathBuf,
+    rooms: Vec<Entry>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Entry {
+    name: Option<String>,
+    alias: Option<String>,
+    host: String,
+    port: u16,
+    key_file: PathBuf,
+    #[serde(default)]
+    on_demand: bool,
+    lease_file: Option<PathBuf>,
+}
+
+pub struct Config {
+    pub listen: SocketAddr,
+    pub certificate: PathBuf,
+    pub private_key: PathBuf,
+    pub rooms: Vec<Room>,
+}
+
+pub struct Room {
+    pub name: Option<String>,
+    pub alias: Option<String>,
+    pub host: String,
+    pub port: u16,
+    pub key: Key,
+    pub lease: Option<PathBuf>,
+}
+
+pub fn canonical(bytes: &[u8]) -> Option<String> {
+    if !(3..=24).contains(&bytes.len()) || !bytes.iter().all(u8::is_ascii_alphanumeric) {
+        return None;
+    }
+    Some(std::str::from_utf8(bytes).ok()?.to_ascii_uppercase())
+}
+
+// Applied to canonical names. Only an explicit 'name' may use this namespace,
+// even if a future code generator starts emitting mixed letters and digits.
+pub fn reserved(name: &str) -> bool {
+    matches!(name.as_bytes(), [b'I', b'M', b'N', b'0'..=b'9'])
+}
+
+fn legacy(alias: &str) -> bool {
+    alias.len() == 4
+        && (alias.bytes().all(|c| c.is_ascii_uppercase())
+            || alias.bytes().all(|c| c.is_ascii_digit()))
+}
+
+fn valid_host(host: &str) -> bool {
+    if let Ok(addr) = host.parse::<IpAddr>() {
+        return !addr.is_unspecified() && !addr.is_multicast() && addr != IpAddr::from([255; 4]);
+    }
+    host.len() <= 253
+        && host.split('.').all(|part| {
+            (1..=63).contains(&part.len())
+                && !part.starts_with('-')
+                && !part.ends_with('-')
+                && part.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+        })
+}
+
+fn private_file(path: &Path, kind: &str) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let info = fs::metadata(path).with_context(|| format!("reading {kind}"))?;
+    ensure!(info.is_file(), "{kind} must be a regular file");
+    ensure!(
+        info.permissions().mode() & 0o077 == 0,
+        "{kind} must be private (chmod 600)"
+    );
+    Ok(())
+}
+
+fn read_key(path: &Path) -> Result<Key> {
+    private_file(path, "registration key")?;
+    let bytes = fs::read(path)?;
+    let bytes = bytes
+        .strip_suffix(b"\r\n")
+        .or_else(|| bytes.strip_suffix(b"\n"))
+        .unwrap_or(&bytes);
+    ensure!(
+        bytes.len() == KEY_LEN && bytes.iter().all(u8::is_ascii_hexdigit),
+        "expected 64 hexadecimal characters from 'openssl rand -hex 32'"
+    );
+    // Fieldwork transmits the ASCII key verbatim, including letter case.
+    Ok(bytes.try_into()?)
+}
+
+impl Config {
+    pub fn load(path: &Path) -> Result<Self> {
+        let source = fs::read_to_string(path).context("cannot read configuration")?;
+        let file: File = toml::from_str(&source).map_err(|e| {
+            let line = e.span().map_or(1, |s| {
+                1 + source.as_bytes()[..s.start]
+                    .iter()
+                    .filter(|&&c| c == b'\n')
+                    .count()
+            });
+            anyhow::anyhow!(
+                "invalid directory TOML near line {line}, check the example configuration"
+            )
+        })?;
+        ensure!(
+            file.listen.port() != 0,
+            "listen must include a nonzero UDP port"
+        );
+        ensure!(
+            (1..=MAX_ROOMS).contains(&file.rooms.len()),
+            "configure 1 to {MAX_ROOMS} rooms"
+        );
+        let base = path.parent().unwrap_or(Path::new("."));
+        let mut names = HashSet::new();
+        let mut leases = HashSet::new();
+        let mut endpoints = HashSet::new();
+        let mut rooms = Vec::new();
+        for (i, entry) in file.rooms.into_iter().enumerate() {
+            let n = i + 1;
+            let normalize = |s: String| {
+                canonical(s.as_bytes())
+                    .with_context(|| format!("room {n} expects 3 to 24 ASCII letters or digits"))
+            };
+            let mut name = entry.name.map(normalize).transpose()?;
+            let alias = entry.alias.map(normalize).transpose()?;
+            ensure!(
+                !entry.on_demand || name.is_none(),
+                "room {n} cannot be both named and on demand"
+            );
+            if let Some(a) = &alias {
+                ensure!(
+                    name.is_some() && !reserved(a) && legacy(a),
+                    "room {n} alias requires a name and four letters or four digits"
+                );
+            }
+            ensure!(
+                entry.on_demand || entry.lease_file.is_none(),
+                "room {n} lease_file requires on_demand"
+            );
+            let lease = if entry.on_demand {
+                let path = base.join(
+                    entry
+                        .lease_file
+                        .unwrap_or_else(|| entry.key_file.with_added_extension("lease")),
+                );
+                ensure!(leases.insert(path.clone()), "duplicate lease file");
+                match fs::read_to_string(&path) {
+                    Ok(code) => {
+                        ensure!(
+                            code.len() == 4 && code.bytes().all(|c| c.is_ascii_uppercase()),
+                            "invalid lease for room {n}, check the original assignment"
+                        );
+                        name = Some(code);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                    Err(e) => return Err(e).context("cannot read lease"),
+                }
+                Some(path)
+            } else {
+                None
+            };
+            for label in name.iter().chain(&alias) {
+                ensure!(
+                    names.insert(label.clone()),
+                    "duplicate name or alias {label}"
+                );
+            }
+            ensure!(
+                entry.port != 0 && valid_host(&entry.host),
+                "room {n} has an invalid destination"
+            );
+            let host = entry
+                .host
+                .parse::<IpAddr>()
+                .map_or_else(|_| entry.host.to_ascii_lowercase(), |ip| ip.to_string());
+            ensure!(
+                endpoints.insert((host.clone(), entry.port)),
+                "duplicate destination for room {n}"
+            );
+            let key = read_key(&base.join(entry.key_file))
+                .with_context(|| format!("room {n} registration key"))?;
+            ensure!(
+                !rooms.iter().any(|r: &Room| r.key == key),
+                "room {n} needs a unique registration key"
+            );
+            rooms.push(Room {
+                name,
+                alias,
+                host,
+                port: entry.port,
+                key,
+                lease,
+            });
+        }
+        let private_key = base.join(file.private_key);
+        private_file(&private_key, "TLS private key")?;
+        Ok(Self {
+            listen: file.listen,
+            certificate: base.join(file.certificate),
+            private_key,
+            rooms,
+        })
+    }
+}

@@ -1,0 +1,7 @@
+/target/
+/dist/
+*.pem
+*.key
+*.secret
+/directory.toml
+*.lease
