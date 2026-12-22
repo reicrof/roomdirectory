@@ -20,6 +20,8 @@ const IDLE: Duration = Duration::from_secs(90);
 const PER_ROOM: usize = 32;
 const TOTAL: usize = 512;
 const BATCH: usize = 1024;
+pub const DEFAULT_RELAY_KIB_S: u32 = 32 * 1024;
+pub const MIN_RELAY_KIB_S: u32 = 16;
 
 fn batches() -> tokio::time::Interval {
     let mut timer = tokio::time::interval(Duration::from_millis(10));
@@ -29,26 +31,41 @@ fn batches() -> tokio::time::Interval {
 
 // Token buckets start full and hold at most one second's allowance. Control
 // packets have fixed size and only spend packet credits.
-struct Budget<const PPS: u32, const BPS: u32 = 0> {
+struct Budget<const PPS: u32> {
     last: Instant,
     packets: f64,
     bytes: f64,
+    bytes_per_second: u32,
 }
 
-impl<const PPS: u32, const BPS: u32> Budget<PPS, BPS> {
-    fn new(now: Instant) -> Self {
+impl<const PPS: u32> Budget<PPS> {
+    fn new(now: Instant, bytes_per_second: u32) -> Self {
         Self {
             last: now,
             packets: PPS.into(),
-            bytes: BPS.into(),
+            bytes: bytes_per_second.into(),
+            bytes_per_second,
         }
     }
 
-    fn take(&mut self, now: Instant, len: usize) -> bool {
+    fn refill(&mut self, now: Instant) {
         let dt = now.duration_since(self.last).as_secs_f64();
         self.last = now;
         self.packets = (self.packets + dt * f64::from(PPS)).min(PPS.into());
-        self.bytes = (self.bytes + dt * f64::from(BPS)).min(BPS.into());
+        let rate = f64::from(self.bytes_per_second);
+        self.bytes = (self.bytes + dt * rate).min(rate);
+    }
+
+    fn set_rate(&mut self, now: Instant, bytes_per_second: u32) {
+        // Credit elapsed time at the old rate. A change can trim the burst
+        // allowance, but must never reset either packet or byte credits.
+        self.refill(now);
+        self.bytes_per_second = bytes_per_second;
+        self.bytes = self.bytes.min(bytes_per_second.into());
+    }
+
+    fn take(&mut self, now: Instant, len: usize) -> bool {
+        self.refill(now);
         if self.packets < 1.0 || self.bytes < len as f64 {
             return false;
         }
@@ -70,7 +87,7 @@ struct Side {
     binding: Option<Binding>,
     last_data: Option<Instant>,
     control: Budget<16>,
-    data: Budget<512, { 256 * 1024 }>,
+    data: Budget<512>,
 }
 
 impl Side {
@@ -80,8 +97,8 @@ impl Side {
             ip,
             binding: None,
             last_data: None,
-            control: Budget::new(now),
-            data: Budget::new(now),
+            control: Budget::new(now, 0),
+            data: Budget::new(now, 256 * 1024),
         }
     }
 
@@ -157,7 +174,7 @@ struct State {
     pairs: HashMap<Token, Pair>,
     clients: HashMap<Token, Token>,
     control: Budget<8192>,
-    data: Budget<65536, { 32 * 1024 * 1024 }>,
+    data: Budget<65536>,
 }
 
 impl State {
@@ -275,14 +292,27 @@ impl Relay {
             state: Arc::new(Mutex::new(State {
                 pairs: HashMap::new(),
                 clients: HashMap::new(),
-                control: Budget::new(now),
-                data: Budget::new(now),
+                control: Budget::new(now, 0),
+                data: Budget::new(now, DEFAULT_RELAY_KIB_S * 1024),
             })),
         }
     }
 
     pub fn port(&self) -> u16 {
         self.port
+    }
+
+    pub fn limit_kib_s(&self) -> u32 {
+        self.state.lock().unwrap().data.bytes_per_second / 1024
+    }
+
+    pub fn set_limit_kib_s(&self, limit: u32) -> bool {
+        if !(MIN_RELAY_KIB_S..=DEFAULT_RELAY_KIB_S).contains(&limit) {
+            return false;
+        }
+        let mut state = self.state.lock().unwrap();
+        state.data.set_rate(Instant::now(), limit * 1024);
+        true
     }
 
     pub fn allocate(
@@ -500,6 +530,24 @@ mod tests {
     }
 
     #[test]
+    fn cancelling_one_room_removes_all_its_keys_and_keeps_other_peers_live() {
+        let r = Relay::new(42001);
+        let (h, c, _) = connect(&r, 0, CLIENT, 3);
+        let (a, b, _) = connect(&r, 1, OTHER, 3);
+        let (pending, _) = r.allocate(0, IP, IP, 2).unwrap();
+        r.clone().cancel_room(0);
+        let now = Instant::now();
+        assert!(inject(&r, now, HOST, data(h)).is_empty());
+        assert!(inject(&r, now, CLIENT, data(c)).is_empty());
+        assert!(inject(&r, now, HOST, bind(pending)).is_empty());
+        assert_eq!(inject(&r, now, HOST, data(a)).len(), 1);
+        assert_eq!(inject(&r, now, OTHER, data(b)).len(), 1);
+        let state = r.state.lock().unwrap();
+        assert_eq!(state.pairs.len(), 1);
+        assert_eq!(state.clients.len(), 1);
+    }
+
+    #[test]
     fn private_peers_and_forced_relay_get_only_zero_addresses() {
         let r = Relay::new(42006);
         for ip in [
@@ -671,6 +719,51 @@ mod tests {
         assert!(r.allocate(0, IP, IP, 2).is_some());
         assert_eq!(r.state.lock().unwrap().pairs.len(), 1);
         assert_eq!(r.state.lock().unwrap().clients.len(), 1);
+    }
+
+    #[test]
+    fn live_limit_is_shared_across_rooms_and_directions() {
+        let r = Relay::new(42001);
+        let (h, _, _) = connect(&r, 0, CLIENT, 3);
+        let (_, c, _) = connect(&r, 1, OTHER, 3);
+        let admin = r.clone();
+        assert_eq!(r.limit_kib_s(), 32768);
+        assert!(admin.set_limit_kib_s(16));
+        for invalid in [0, 15, 32769, u32::MAX] {
+            assert!(!admin.set_limit_kib_s(invalid));
+        }
+        assert_eq!(r.limit_kib_s(), 16);
+        let now = Instant::now();
+        let packet = |token| frame(b"FWR0", token, &[42; 1024 - HEADER]);
+        for _ in 0..8 {
+            assert_eq!(inject(&r, now, HOST, packet(h)).len(), 1);
+            assert_eq!(inject(&r, now, OTHER, packet(c)).len(), 1);
+        }
+        assert!(inject(&r, now, HOST, data(h)).is_empty());
+        assert!(inject(&r, now, OTHER, data(c)).is_empty());
+        assert_eq!(inject(&r, now, OTHER, bind(c)).len(), 1);
+        assert!(admin.set_limit_kib_s(DEFAULT_RELAY_KIB_S));
+        assert_eq!(r.limit_kib_s(), 32768);
+        let later = Instant::now() + Duration::from_millis(1);
+        assert_eq!(inject(&r, later, OTHER, packet(c)).len(), 1);
+    }
+
+    #[test]
+    fn rate_edits_preserve_spent_credits_and_refill_at_the_old_rate() {
+        let now = Instant::now();
+        let mut budget = Budget::<4>::new(now, 16 * 1024);
+        assert!(budget.take(now, 16 * 1024));
+        let later = now + Duration::from_millis(125);
+        budget.set_rate(later, 32 * 1024);
+        assert_eq!(budget.packets, 3.5);
+        assert_eq!(budget.bytes, 2048.0);
+        budget.set_rate(later, 16 * 1024);
+        budget.set_rate(later, 16 * 1024);
+        assert!(budget.take(later, 2048));
+        assert!(!budget.take(later, 1));
+        let refill = later + Duration::from_micros(62_500);
+        assert!(budget.take(refill, 1024));
+        assert!(!budget.take(refill, 1));
     }
 
     #[test]

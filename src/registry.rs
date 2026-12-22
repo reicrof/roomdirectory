@@ -18,7 +18,7 @@ use std::{
     time::{Duration, Instant},
 };
 use subtle::ConstantTimeEq;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 
 pub type Directory = Rc<RefCell<Registry>>;
 
@@ -53,7 +53,16 @@ impl Drop for Allocation {
     }
 }
 
+// Keep a forced closure with the quarantined code. If the QUIC close was
+// lost, an automatic retry must not immediately claim a fresh room.
+struct Retired {
+    until: Instant,
+    code: String,
+    revoked: Option<(zeroize::Zeroizing<[u8; 32]>, Error)>,
+}
+
 struct Online {
+    end: watch::Sender<Option<Error>>,
     endpoint: Option<Ipv4Addr>,
     since: Instant,
     heartbeat: Instant,
@@ -67,6 +76,8 @@ struct Online {
 }
 
 struct Slot {
+    // A dedicated host that was ended must wait for an explicit resume.
+    terminated: bool,
     guest: bool,
     lease: Option<Lease>,
     paused: bool,
@@ -78,6 +89,7 @@ struct Slot {
 }
 
 pub struct Registry {
+    guest_idle_s: u32,
     guest_limit: usize,
     guest_enabled: bool,
     guest_attempts: crate::limit::Attempts<4>,
@@ -87,10 +99,11 @@ pub struct Registry {
     passwords: Option<passwords::Store>,
     slots: Vec<Slot>,
     next_host: usize,
-    retired: VecDeque<(Instant, String)>,
+    retired: VecDeque<Retired>,
 }
 
 pub struct Registration {
+    pub end: watch::Receiver<Option<Error>>,
     dir: Directory,
     index: usize,
     pub listed: Option<String>,
@@ -112,6 +125,7 @@ impl Slot {
     fn new(room: Room, guest: bool) -> Self {
         Self {
             room,
+            terminated: false,
             guest,
             lease: None,
             live: None,
@@ -131,6 +145,7 @@ impl Registry {
             .collect();
         Rc::new(RefCell::new(Self {
             guest_limit: 0,
+            guest_idle_s: crate::config::DEFAULT_IDLE_S,
             guest_enabled: false,
             guest_attempts: Default::default(),
             relay: None,
@@ -167,14 +182,17 @@ impl Registry {
                     || slot.room.alias.as_deref() == Some(code)
                     || slot.live.as_ref().and_then(|l| l.code.as_deref()) == Some(code)
             })
-            && !self.retired.iter().any(|(_, old)| old == code)
+            && !self.retired.iter().any(|old| old.code == code)
+    }
+
+    fn expire_invites(&mut self, now: Instant) {
+        while self.retired.front().is_some_and(|old| old.until <= now) {
+            self.retired.pop_front();
+        }
     }
 
     fn allocate(&mut self) -> Result<String> {
-        let now = Instant::now();
-        while self.retired.front().is_some_and(|(until, _)| *until <= now) {
-            self.retired.pop_front();
-        }
+        self.expire_invites(Instant::now());
         // Always leave space to quarantine every current listing on shutdown.
         if self.retired.len() + self.slots.len() >= 1024 {
             return Err(Error::Busy);
@@ -204,6 +222,9 @@ impl Registry {
         }
         let index = matched.ok_or(Error::Denied)?;
         let slot = &reg.slots[index];
+        if slot.terminated {
+            return Err(Error::Terminated);
+        }
         if slot.live.is_some() {
             return Err(Error::Denied);
         }
@@ -228,7 +249,9 @@ impl Registry {
             .clone()
             .or_else(|| code.clone());
         let (channel, commands) = mpsc::channel(crate::CONNECTIONS);
+        let (stop, end) = watch::channel(None);
         self.slots[index].live = Some(Online {
+            end: stop,
             endpoint: None,
             since: Instant::now(),
             heartbeat: Instant::now(),
@@ -242,6 +265,7 @@ impl Registry {
         });
         self.registered(index);
         Registration {
+            end,
             dir: dir.clone(),
             index,
             listed,
@@ -367,37 +391,70 @@ impl Registration {
             lease.quitting = true;
             return;
         }
-        let room = &mut reg.slots[self.index].room;
+        reg.release_assignment(self.index);
+    }
+}
+
+impl Registry {
+    fn release_assignment(&mut self, index: usize) {
+        let room = &mut self.slots[index].room;
         if let Some(path) = &room.lease
             && room.name.is_some()
         {
             if let Err(e) = fs::remove_file(path) {
-                eprintln!(
-                    "Could not retire assignment for host {} ({e})",
-                    self.index + 1
-                );
+                eprintln!("Could not retire assignment for host {} ({e})", index + 1);
             } else {
                 room.name = None;
             }
         }
     }
+
+    // Detach synchronously so no offer can finish against the old host.
+    // End notifications bypass queued offers, including a full channel.
+    fn close_listing(&mut self, index: usize, reason: Option<Error>) {
+        self.disconnected(index, reason);
+        let slot = &mut self.slots[index];
+        let old = slot.live.take();
+        if let Some(why) = reason {
+            if let Some(live) = &old {
+                live.end.send_replace(Some(why));
+            }
+            if slot.guest {
+                self.retire_guest(index, Some(why));
+                return;
+            }
+            slot.terminated = true;
+            slot.paused = true;
+            if let Some(relay) = &self.relay {
+                relay.cancel_room(index);
+            }
+            self.release_assignment(index);
+        } else if slot.guest {
+            self.disconnect_guest(index);
+            return;
+        }
+        if self.slots[index].room.name.is_none()
+            && let Some(code) = old.and_then(|l| l.code)
+        {
+            self.quarantine(code, None);
+        }
+    }
+
+    fn quarantine(&mut self, code: String, revoked: Option<(zeroize::Zeroizing<[u8; 32]>, Error)>) {
+        self.retired.push_back(Retired {
+            until: Instant::now() + Duration::from_secs(60),
+            code,
+            revoked,
+        });
+    }
 }
 
 impl Drop for Registration {
     fn drop(&mut self) {
-        let mut reg = self.dir.borrow_mut();
-        reg.disconnected(self.index);
-        let slot = &mut reg.slots[self.index];
-        let old = slot.live.take();
-        if slot.guest {
-            reg.disconnect_guest(self.index);
-            return;
-        }
-        if slot.room.name.is_none()
-            && let Some(code) = old.and_then(|l| l.code)
-        {
-            reg.retired
-                .push_back((Instant::now() + Duration::from_secs(60), code));
+        // A forced close already retired this listing. The same index may
+        // even belong to a different host by the time its task unwinds.
+        if self.end.borrow().is_none() {
+            self.dir.borrow_mut().close_listing(self.index, None);
         }
     }
 }
@@ -604,7 +661,7 @@ mod tests {
         drop(reg);
         assert!(!dir.borrow().available(&code));
         assert!(Registry::route(&dir, 1, Some(&code)).is_err());
-        dir.borrow_mut().retired[0].0 = Instant::now();
+        dir.borrow_mut().retired[0].until = Instant::now();
         let _ = dir.borrow_mut().allocate().unwrap();
         assert!(dir.borrow().available(&code));
     }

@@ -16,7 +16,7 @@ import time
 from fieldwork import HOST, expect, stop
 
 
-def check(directory, arena, root, stack, passwords=False, paths=False):
+def check(directory, arena, root, stack, passwords=False, paths=False, controls=False):
     cert, key = root / "cert.pem", root / "key.pem"
     subprocess.run([
         "openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
@@ -63,19 +63,19 @@ port = {pool[1]}
 key_file = 'pool.secret'
 """)
 
-    def start(*args, secret=None):
+    def start(*args, secret=None, stderr=None):
         env = dict(os.environ, FW_ROOM_KEY=secret) if secret else None
-        process = subprocess.Popen(args, cwd=root, env=env, stdout=subprocess.PIPE, bufsize=0)
+        process = subprocess.Popen(args, cwd=root, env=env, stdout=subprocess.PIPE, stderr=stderr, bufsize=0)
         stack.callback(stop, process)
         return process
 
     discovery = ["--ca", cert, "--directory", HOST, "--directory-port", str(port)]
 
-    def host(slot, name, seconds=60, binary=arena):
+    def host(slot, name, seconds=60, binary=arena, stderr=None):
         sock, game_port = slot
         sock.close()
         server = start(binary, "--server", "--bind", HOST, "--port", str(game_port), "--cert", cert,
-                       "--key", key, *discovery, "--seconds", str(seconds), secret=keys[name])
+                       "--key", key, *discovery, "--seconds", str(seconds), secret=keys[name], stderr=stderr)
         expect(server, f"LISTEN {game_port}")
         return server
 
@@ -159,6 +159,44 @@ key_file = 'pool.secret'
     request(token=keys["fixed"], status=401)
     initial = registered(False, False)
     assert initial["passwords_enabled"] is passwords
+    if controls:
+        assert initial["limits"] == dict(relay_kib_s=None, guest_idle_s=None)
+        unavailable = dict(instance=initial["instance"], revision=initial["revision"], **initial["limits"])
+        request("/api/limits", body=unavailable, status=400)
+        request("/api/limits", body=dict(unavailable, relay_kib_s=512), status=400)
+        server = host(fixed, "fixed", stderr=subprocess.PIPE)
+        expect(server, "ROOM PINE")
+        online = registered(True, False)
+        end = dict(instance=online["instance"], revision=online["revision"], room=1)
+        request("/api/terminate", body=end, token=None, status=401)
+        request("/api/terminate", body=end, origin="https://other.invalid", status=403)
+        request("/api/terminate", body=dict(end, room=None), status=400)
+        ended = request("/api/terminate", body=end)
+        assert ended["revision"] > online["revision"] and ended["rooms"][0]["paused"]
+        out, err = server.communicate(timeout=5)
+        assert server.returncode and b"Room ended by administrator" in err, (out, err)
+        offline = registered(False, False)
+        assert offline["rooms"][0]["paused"] and not offline["rooms"][1]["paused"] and not offline["paused"]
+
+        # Verify an actual rejected registration even if the server retries.
+        blocked = host(fixed, "fixed")
+        deadline = time.monotonic() + 8
+        while True:
+            state = request()
+            assert not state["rooms"][0]["online"] and state["totals"]["registrations"] == 1
+            if state["totals"]["refused_hosts"] > offline["totals"]["refused_hosts"]:
+                break
+            if time.monotonic() >= deadline:
+                raise TimeoutError("Expected a refused registration for the terminated server")
+            time.sleep(.2)
+        stop(blocked)
+        resumed = request(admission, body=control(request(), 1, False))
+        assert not resumed["rooms"][0]["paused"]
+        restarted = host(fixed, "fixed")
+        expect(restarted, "ROOM PINE")
+        assert registered(True, False)["totals"]["registrations"] == 2
+        print("PASS  Dedicated host terminated, registration refused until admissions resumed")
+        return
     if paths:
         expect_paths(None, None, joins=None)
     if passwords:
@@ -256,7 +294,11 @@ if __name__ == "__main__":
     parser.add_argument("arena", type=Path)
     parser.add_argument("--passwords", action="store_true", help="Exercise password management and live reconnection")
     parser.add_argument("--paths", action="store_true", help="Verify active players and joins with reporting hosts")
+    parser.add_argument("--controls", action="store_true", help="End a dedicated game and reopen registration")
     args = parser.parse_args()
+    if args.controls and (args.passwords or args.paths):
+        parser.error("--controls is a separate scenario from --paths and --passwords")
     os.umask(0o077)
     with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
-        check(args.directory.resolve(), args.arena.resolve(), Path(tmp).resolve(), stack, args.passwords, args.paths)
+        check(args.directory.resolve(), args.arena.resolve(), Path(tmp).resolve(), stack,
+              args.passwords, args.paths, args.controls)

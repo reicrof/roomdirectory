@@ -83,7 +83,9 @@ async fn host(
     }
     if reg.wants_paths() {
         wire::send(&mut tx, wire::REQUEST_PATHS).await?;
-        wire::send(&mut tx, wire::REQUEST_PLAYERS).await?;
+        if reg.wants_players() {
+            wire::send(&mut tx, wire::REQUEST_PLAYERS).await?;
+        }
     }
     let mut pending: HashMap<u32, oneshot::Sender<wire::Result<()>>> = HashMap::new();
     let mut serial = 0u32;
@@ -162,13 +164,18 @@ async fn serve_host(
     rx: RecvStream,
 ) -> wire::Result<()> {
     let deadline = reg.guest_deadline();
-    let serving = host(conn, &mut reg, tx, rx);
-    let result = if let Some(deadline) = deadline {
-        tokio::time::timeout_at(deadline.into(), serving)
-            .await
-            .unwrap_or(Err(Error::HostExpired))
-    } else {
-        serving.await
+    let mut end = reg.end.clone();
+    let result = tokio::select! {
+        biased;
+        _ = end.changed() => return Err(end.borrow().unwrap_or(Error::Expired)),
+        result = async {
+            let serving = host(conn, &mut reg, tx, rx);
+            if let Some(deadline) = deadline {
+                tokio::time::timeout_at(deadline.into(), serving).await.unwrap_or(Err(Error::HostExpired))
+            } else {
+                serving.await
+            }
+        } => result,
     };
     if matches!(conn.close_reason(), Some(quinn::ConnectionError::ApplicationClosed(reason)) if reason.error_code == 100u32.into())
     {
@@ -311,6 +318,7 @@ async fn main() -> Result<()> {
     let server = transport(&config)?;
     let dir = Registry::new(config.rooms);
     dir.borrow_mut().enable_guests(config.guest_rooms);
+    dir.borrow_mut().set_guest_timeout(config.guest_idle_s);
     if let Some(path) = config.password_dir {
         dir.borrow_mut().enable_passwords(&path)?;
     }
@@ -326,6 +334,9 @@ async fn main() -> Result<()> {
     if let Some(port) = config.relay_port {
         let addr = std::net::SocketAddr::new(config.listen.ip(), port);
         let relay = relay::Relay::new(port);
+        if !relay.set_limit_kib_s(config.relay_kib_s) {
+            bail!("invalid relay bandwidth limit");
+        }
         dir.borrow_mut().relay = Some(relay.clone());
         if addr == config.listen {
             shared = Some(relay);

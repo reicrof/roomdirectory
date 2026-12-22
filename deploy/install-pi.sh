@@ -89,8 +89,12 @@ if $fresh; then
 listen = "0.0.0.0:42001"
 # Uncomment to share the discovery socket for IPv4 hole punching and relay.
 # relay_port = 42001
+# Only with relay_port. All rooms share 16-32768 KiB/s of forwarding capacity.
+# relay_kib_s = 32768
 # With relay_port, any compatible client can host code-only rooms (1-16, default 0).
 # guest_rooms = 4
+# Only with guest_rooms above zero. Seconds without a remote player (5-86400).
+# guest_idle_s = 600
 certificate = "directory.pem"
 private_key = "directory.key"
 password_dir = "$state/passwords"

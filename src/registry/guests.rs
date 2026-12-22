@@ -5,6 +5,7 @@ use super::*;
 
 pub(super) struct Lease {
     pub(super) code: String,
+    pub(super) empty_since: Option<Instant>,
     pub(super) fingerprint: [u8; 32],
     resume: zeroize::Zeroizing<[u8; 32]>,
     protocol: u32,
@@ -55,6 +56,14 @@ impl Registry {
         let mut reg = dir.borrow_mut();
         let now = Instant::now();
         reg.expire_guests(now);
+        for old in &reg.retired {
+            if let Some((secret, reason)) = &old.revoked
+                && old.until > now
+                && bool::from(secret.ct_eq(&resume))
+            {
+                return Err(*reason);
+            }
+        }
         let mut reclaim = None;
         let mut from_ip = 0;
         for (i, slot) in reg.slots.iter().enumerate() {
@@ -95,6 +104,7 @@ impl Registry {
             let code = reg.allocate()?;
             reg.slots[index].lease = Some(Lease {
                 code,
+                empty_since: Some(now),
                 fingerprint,
                 resume: zeroize::Zeroizing::new(resume),
                 protocol,
@@ -108,6 +118,9 @@ impl Registry {
         let lease = reg.slots[index].lease.as_mut().unwrap();
         lease.ip = addr;
         lease.expires = None;
+        // Preserve elapsed idle time over a reconnect. A previously occupied
+        // room has until its next few heartbeats to confirm occupancy again.
+        lease.empty_since.get_or_insert(now);
         let code = lease.code.clone();
         Ok(reg.online(dir, index, protocol, Some(code)))
     }
@@ -115,26 +128,41 @@ impl Registry {
     pub(super) fn disconnect_guest(&mut self, index: usize) {
         let lease = self.slots[index].lease.as_mut().unwrap();
         if lease.quitting {
-            self.retire_guest(index);
+            self.retire_guest(index, None);
         } else {
             lease.expires = Some(lease.deadline.min(Instant::now() + Duration::from_secs(30)));
         }
     }
 
+    pub fn set_guest_timeout(&mut self, seconds: u32) {
+        self.guest_idle_s = seconds;
+        self.expire_guests(Instant::now());
+    }
+
     pub fn expire_guests(&mut self, now: Instant) {
+        // Drop retired resume credentials promptly even on a quiet server.
+        self.expire_invites(now);
         for index in self.slots.len() - self.guest_limit..self.slots.len() {
-            if self.slots[index]
-                .lease
-                .as_ref()
-                .and_then(|l| l.expires)
-                .is_some_and(|end| end <= now)
-            {
-                self.retire_guest(index);
+            let Some(lease) = &self.slots[index].lease else {
+                continue;
+            };
+            if let Some(end) = lease.expires {
+                // Preserve the existing 30-second control reconnect window.
+                if end <= now {
+                    // A lost connection released after its grace period
+                    // may still request a new code under the usual limits.
+                    self.disconnected(index, Some(Error::HostExpired));
+                    self.retire_guest(index, None);
+                }
+            } else if lease.empty_since.is_some_and(|since| {
+                now.saturating_duration_since(since).as_secs() >= u64::from(self.guest_idle_s)
+            }) {
+                self.close_listing(index, Some(Error::Idle));
             }
         }
     }
 
-    fn retire_guest(&mut self, index: usize) {
+    pub(super) fn retire_guest(&mut self, index: usize, reason: Option<Error>) {
         let slot = &mut self.slots[index];
         let lease = slot.lease.take().unwrap();
         slot.paused = false;
@@ -142,8 +170,7 @@ impl Registry {
         if let Some(relay) = &self.relay {
             relay.cancel_room(index);
         }
-        self.retired
-            .push_back((Instant::now() + Duration::from_secs(60), lease.code));
+        self.quarantine(lease.code, reason.map(|why| (lease.resume, why)));
     }
 }
 
@@ -154,6 +181,108 @@ mod tests {
 
     fn host(dir: &Directory, id: u8) -> Result<Registration> {
         Registry::register_guest(dir, 7, LOCAL, [id; 32], [id + 10; 32])
+    }
+
+    #[test]
+    fn empty_timer_uses_remote_seats_without_a_dashboard() {
+        use crate::wire::PathSample;
+        let dir = Registry::new(vec![]);
+        dir.borrow_mut().enable_guests(1);
+        dir.borrow_mut().set_guest_timeout(5);
+        let reg = host(&dir, 1).unwrap();
+        assert!(reg.wants_paths() && !reg.wants_players());
+        let report = |active| {
+            let paths = [None, Some(PathSample { active, joins: 1 }), None];
+            reg.heartbeat(Duration::ZERO, Some(paths)).unwrap();
+        };
+        report(1);
+        dir.borrow_mut()
+            .expire_guests(Instant::now() + Duration::from_secs(60));
+        assert!(reg.end.borrow().is_none());
+        assert_eq!(reg.players(vec![]), Err(Error::Malformed));
+        report(0);
+        let since = dir.borrow().slots[0]
+            .lease
+            .as_ref()
+            .unwrap()
+            .empty_since
+            .unwrap();
+        report(0);
+        dir.borrow_mut()
+            .expire_guests(since + Duration::from_millis(4999));
+        assert!(reg.end.borrow().is_none());
+        dir.borrow_mut()
+            .expire_guests(since + Duration::from_secs(5));
+        assert_eq!(*reg.end.borrow(), Some(Error::Idle));
+        assert!(matches!(host(&dir, 1), Err(Error::Idle)));
+    }
+
+    #[test]
+    fn shortening_the_timeout_reaps_idle_rooms_without_resetting_the_clock() {
+        let dir = Registry::new(vec![]);
+        dir.borrow_mut().enable_guests(1);
+        dir.borrow_mut().enable_monitor().unwrap();
+        dir.borrow_mut().relay = Some(Relay::new(42001));
+        let first = host(&dir, 1).unwrap();
+        let start = Instant::now() - Duration::from_secs(10);
+        dir.borrow_mut().slots[0]
+            .lease
+            .as_mut()
+            .unwrap()
+            .empty_since = Some(start);
+        drop(first);
+        // Re-registering must not buy a fresh timeout every time.
+        let back = host(&dir, 1).unwrap();
+        assert_eq!(
+            dir.borrow().slots[0].lease.as_ref().unwrap().empty_since,
+            Some(start)
+        );
+        let mut reg = dir.borrow_mut();
+        assert!(!reg.set_limits(Some(256), Some(4)));
+        assert_eq!(reg.snapshot()["limits"]["relay_kib_s"], 32768);
+        assert!(reg.set_limits(Some(256), Some(5)));
+        assert_eq!(*back.end.borrow(), Some(Error::Idle));
+        assert_eq!(reg.snapshot()["guest_hosting"]["active"], 0);
+    }
+
+    #[tokio::test]
+    async fn ending_a_room_invalidates_pending_offers_and_protects_the_next_host() {
+        let dir = Registry::new(vec![]);
+        dir.borrow_mut().enable_guests(1);
+        dir.borrow_mut().enable_monitor().unwrap();
+        dir.borrow_mut().relay = Some(Relay::new(42001));
+        let mut old = host(&dir, 1).unwrap();
+        old.set_endpoint(Some(Ipv4Addr::LOCALHOST));
+        let snapshot = dir.borrow().snapshot();
+        let instance = snapshot["instance"].as_str().unwrap();
+        let revision = snapshot["revision"].as_u64().unwrap();
+        let mut route = Registry::route(&dir, 7, old.listed.as_deref()).unwrap();
+        let _pair = route.allocate(LOCAL).unwrap().unwrap();
+        let (reply, new) = tokio::join!(route.admit(), async {
+            let Some(Command::Offer(_, ack)) = old.commands.recv().await else {
+                panic!()
+            };
+            assert!(!dir.borrow_mut().terminate(instance, revision, 0));
+            assert!(dir.borrow_mut().terminate(instance, revision, 1));
+            assert_eq!(*old.end.borrow(), Some(Error::Terminated));
+            assert!(matches!(host(&dir, 1), Err(Error::Terminated)));
+            let new = host(&dir, 2).unwrap();
+            ack.send(Ok(())).unwrap();
+            new
+        });
+        assert_eq!(reply, Err(Error::NotFound));
+        drop(old);
+        assert!(!dir.borrow_mut().terminate(instance, revision, 1));
+        assert!(Registry::route(&dir, 7, new.listed.as_deref()).is_ok());
+        drop(new);
+        let reserved = dir.borrow().snapshot();
+        assert!(reserved["rooms"][0]["reserved"].as_bool().unwrap());
+        assert!(
+            dir.borrow_mut()
+                .terminate(instance, reserved["revision"].as_u64().unwrap(), 1)
+        );
+        assert!(matches!(host(&dir, 2), Err(Error::Terminated)));
+        assert!(dir.borrow().slots[0].lease.is_none());
     }
 
     #[test]

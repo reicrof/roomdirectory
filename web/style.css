@@ -15,6 +15,8 @@ button:active:not(:disabled) { transform:translateY(1px) }
 button:disabled { opacity:.55; cursor:default }
 button.primary { background:var(--ink); color:white; border-color:var(--ink) }
 button.primary:not(:disabled):hover { background:#284641 }
+button.danger { background:#a5371e; border-color:#a5371e }
+button.danger:not(:disabled):hover { background:#882b17 }
 :focus-visible { outline:3px solid #4ccab1; outline-offset:2px }
 svg { flex:none; width:16px; height:16px; stroke:currentColor; stroke-width:1.8; stroke-linejoin:round; stroke-linecap:round; fill:none }
 .wrap { width:min(1392px,93%); margin:auto }
@@ -48,10 +50,10 @@ h2 { font-size:16px; line-height:1.25; letter-spacing:-.32px; display:flex; alig
 .title { margin:29px 0 22px }
 .title>div { gap:16px }
 #mode { color:var(--muted); font-size:13px }
-#global,#hosting { font-size:13px; box-shadow:0 1px 1px #163c2d06 }
+#global,#hosting,#edit-limits { font-size:13px; box-shadow:0 1px 1px #163c2d06 }
 #global svg,#hosting svg { width:14px }
-#guest-hosting { border-bottom:1px solid var(--line) }
-#hosting-count { font-size:13px; color:var(--muted); margin-top:4px }
+#guest-hosting,#limits { border-bottom:1px solid var(--line) }
+#hosting-count,#limits-summary { font-size:13px; color:var(--muted); margin-top:4px }
 #hosting-status { font-size:12px; letter-spacing:0 }
 .notice { background:#fff2df; border:1px solid #efcca1; color:#89461e; margin-bottom:16px; padding:12px 16px; border-radius:8px }
 .workspace { display:grid; grid-template-columns:minmax(0,1fr) clamp(302px,26%,356px); gap:20px }
@@ -100,7 +102,7 @@ th:nth-child(6),td:nth-child(6) { text-align:center }
 tbody tr+tr { border-top:1px solid #e8edeb }
 tbody tr:hover { background:#fbfdfc }
 td small { display:block; margin-top:2px; font-size:12px; color:var(--muted) }
-td:first-child { min-width:106px; white-space:normal }
+td:first-child { min-width:106px; white-space:normal; overflow-wrap:anywhere }
 td strong,.room-code { font:600 14px var(--mono); letter-spacing:.2px }
 .room-code { display:inline; background:none; padding:0; white-space:normal; border:none; text-align:left; height:auto; overflow-wrap:anywhere }
 .room-code svg { vertical-align:middle; color:var(--muted); width:13px; height:13px; margin-left:7px; opacity:.65 }
@@ -120,8 +122,10 @@ tbody .player-row { border-top:none }
 .pings li span:nth-child(2) { white-space:normal }
 .pings li :last-child { margin-left:auto; white-space:nowrap }
 .pings li b { color:var(--teal) }
-.action,.password { height:29px; width:88px; padding:0; font-size:12px; gap:6px; border-radius:6px }
+.action,.password,.end-room { height:29px; width:88px; padding:0; font-size:12px; gap:6px; border-radius:6px; vertical-align:middle }
 .action svg { width:12px; height:12px }
+.end-room { width:46px; margin-left:7px; color:#a5371e; border-color:#e2c9c3 }
+.end-room:not(:disabled):hover { background:#fff6f2; border-color:#c68170 }
 .password { width:113px; color:var(--muted) }
 .password svg { width:14px; height:14px }
 .password.protected { color:#674694; background:#f7f4fd; border-color:#d7c9ee }
@@ -153,8 +157,11 @@ dialog::backdrop { background:#152a2866 }
 .buttons { justify-content:flex-end; gap:12px }
 dialog h2 { font-size:19px; overflow-wrap:anywhere }
 dialog p { margin-top:10px }
-#password-dialog { width:446px }
-#password-dialog h2 svg { width:21px; height:21px; color:var(--teal) }
+#password-dialog,#limits-dialog { width:446px }
+dialog h2 svg { width:21px; height:21px; color:var(--teal) }
+#limits-form label { font-size:13px; font-weight:600 }
+#limits-form input { display:block; width:100%; margin:5px 0 }
+#limits-form small { display:block; color:var(--muted); font-size:13px; margin-bottom:20px }
 .password-label { gap:16px; flex-wrap:wrap; font-size:13px; font-weight:600 }
 .password-label label { margin-right:auto }
 .password-label button,#remove-password { border:0; height:32px; padding:0; color:var(--teal); gap:5px }
@@ -181,6 +188,12 @@ dialog p { margin-top:10px }
   .workspace { grid-template-columns:100% }
   .stream { position:static; height:410px; min-height:0 }
   .left { gap:14px }
+}
+@media(min-width:721px) and (max-width:1210px) {
+  td:first-child { min-width:86px }
+  td:nth-child(2) { min-width:94px }
+  .action,.end-room { display:flex; width:80px; margin-left:auto }
+  .end-room { margin-top:5px }
 }
 @media(max-width:720px) {
   .wrap { width:92% }
@@ -211,24 +224,25 @@ dialog p { margin-top:10px }
   footer { align-items:start; flex-direction:column }
   table,tbody { display:block }
   thead { display:none }
-  tbody tr { display:grid; grid-template-columns:minmax(0,1fr) auto auto; align-items:center; padding:14px; gap:7px 10px; border-top:1px solid var(--line) }
+  tbody tr { display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:center; padding:14px; gap:7px 10px; border-top:1px solid var(--line) }
   tbody td { height:auto; padding:0!important; font-size:12px }
   tbody td:first-child { min-width:0 }
-  td:nth-child(2) { grid-row:2; grid-column:1/3; max-width:none; color:var(--muted) }
+  td:nth-child(2) { grid-row:2; grid-column:1; min-width:0; max-width:none; color:var(--muted) }
+  td:nth-child(3) { grid-row:1; grid-column:2; text-align:right }
   td:nth-child(4) { grid-row:3; grid-column:1/3; color:var(--muted) }
   td:nth-child(4)::before { content:"Host · " }
   td:nth-child(4) small { display:inline }
   td:nth-child(4) small::before { content:" · " }
-  td:nth-child(5) { grid-row:2; grid-column:3 }
+  td:nth-child(5) { grid-row:2; grid-column:2 }
   td:nth-child(5)::after { content:" tickets"; color:var(--muted) }
-  td:nth-child(6) { grid-row:3; grid-column:3; text-align:right }
-  td:last-child { grid-row:1; grid-column:3 }
+  td:nth-child(6) { grid-row:4; grid-column:1; text-align:left }
+  td:last-child { grid-row:4; grid-column:2 }
   tbody .player-row { display:block; padding-top:0 }
   .player-row td { display:block }
   .pings { display:grid; gap:6px }
   .action { width:80px }
   dialog { padding:20px }
-  #password { font-size:16px }
+  #password,#limits-form input { font-size:16px }
   .buttons { gap:8px; flex-wrap:wrap }
   #toast { width:max-content; max-width:90vw }
 }

@@ -19,6 +19,8 @@ pub enum Error {
     Unavailable = 112,
     HostingDisabled = 113,
     HostExpired = 115,
+    Terminated = 116,
+    Idle = 117,
 }
 
 pub enum Request {
@@ -64,7 +66,7 @@ pub fn request(data: &[u8]) -> Result<(u32, Request)> {
     Ok((protocol, op))
 }
 
-// Only a directory with monitoring enabled requests extended heartbeats.
+// Occupancy drives guest expiry even when the dashboard is disabled.
 // A missing path means unsupported, distinct from a supported path with zero clients.
 pub const REQUEST_PATHS: &[u8] = &[22];
 pub const REQUEST_PLAYERS: &[u8] = &[23];

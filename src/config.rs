@@ -8,6 +8,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub const DEFAULT_IDLE_S: u32 = 600;
+pub const IDLE_RANGE: std::ops::RangeInclusive<u32> = 5..=86400;
 pub const MAX_ROOMS: usize = 16;
 pub const KEY_LEN: usize = 64;
 pub type Key = [u8; KEY_LEN];
@@ -17,6 +19,8 @@ pub type Key = [u8; KEY_LEN];
 struct File {
     listen: SocketAddr,
     relay_port: Option<u16>,
+    relay_kib_s: Option<u32>,
+    guest_idle_s: Option<u32>,
     certificate: PathBuf,
     private_key: PathBuf,
     #[serde(default)]
@@ -55,6 +59,8 @@ pub struct Admin {
 pub struct Config {
     pub admin: Option<Admin>,
     pub relay_port: Option<u16>,
+    pub relay_kib_s: u32,
+    pub guest_idle_s: u32,
     pub password_dir: Option<PathBuf>,
     pub listen: SocketAddr,
     pub certificate: PathBuf,
@@ -164,6 +170,21 @@ impl Config {
             file.guest_rooms == 0 || file.relay_port.is_some(),
             "guest_rooms requires relay_port for peer discovery and fallback"
         );
+        let relay_kib_s = file
+            .relay_kib_s
+            .unwrap_or(crate::relay::DEFAULT_RELAY_KIB_S);
+        ensure!(
+            (file.relay_kib_s.is_none() || file.relay_port.is_some())
+                && (crate::relay::MIN_RELAY_KIB_S..=crate::relay::DEFAULT_RELAY_KIB_S)
+                    .contains(&relay_kib_s),
+            "relay_kib_s requires relay_port and a limit of 16 to 32768 KiB/s"
+        );
+        let guest_idle_s = file.guest_idle_s.unwrap_or(DEFAULT_IDLE_S);
+        ensure!(
+            (file.guest_idle_s.is_none() || file.guest_rooms != 0)
+                && IDLE_RANGE.contains(&guest_idle_s),
+            "guest_idle_s requires guest_rooms and a timeout of 5 to 86400 seconds"
+        );
         let base = path.parent().unwrap_or(Path::new("."));
         let mut names = HashSet::new();
         let mut leases = HashSet::new();
@@ -269,6 +290,8 @@ impl Config {
         Ok(Self {
             listen: file.listen,
             relay_port: file.relay_port,
+            relay_kib_s,
+            guest_idle_s,
             guest_rooms: file.guest_rooms,
             admin,
             password_dir: file.password_dir.map(|p| base.join(p)),

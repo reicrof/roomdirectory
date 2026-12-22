@@ -69,6 +69,25 @@ impl Auth {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct Terminate {
+    instance: String,
+    revision: u64,
+    room: usize,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Limits {
+    instance: String,
+    revision: u64,
+    #[serde(deserialize_with = "Option::deserialize")]
+    relay_kib_s: Option<u32>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    guest_idle_s: Option<u32>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Admission {
     instance: String,
     revision: u64,
@@ -239,6 +258,26 @@ async fn handle(panel: Rc<Panel>, req: Request<Incoming>) -> Result<Reply, Statu
                 ChangeError::Storage => StatusCode::INTERNAL_SERVER_ERROR,
                 ChangeError::Conflict => StatusCode::CONFLICT,
             })?;
+        }
+        (&Method::POST, "/api/limits") => {
+            let change: Limits = read_change(req).await?;
+            let mut reg = panel.dir.borrow_mut();
+            if !reg.current(&change.instance, change.revision) {
+                return Err(StatusCode::CONFLICT);
+            }
+            if !reg.set_limits(change.relay_kib_s, change.guest_idle_s) {
+                return Err(StatusCode::BAD_REQUEST);
+            }
+        }
+        (&Method::POST, "/api/terminate") => {
+            let change: Terminate = read_change(req).await?;
+            if !panel
+                .dir
+                .borrow_mut()
+                .terminate(&change.instance, change.revision, change.room)
+            {
+                return Err(StatusCode::CONFLICT);
+            }
         }
         (&Method::POST, "/api/admission") => {
             let change: Admission = read_change(req).await?;

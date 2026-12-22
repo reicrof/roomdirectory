@@ -13,6 +13,8 @@
   <symbol id="time" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 6.5V12l3.5 2"/></symbol>
   <symbol id="exit" viewBox="0 0 24 24"><path d="M10 4H4v16h6m-1-8h12m-5-5 5 5-5 5"/></symbol>
   <symbol id="pause" viewBox="0 0 24 24"><path stroke-width="3.5" d="M8 5v14M16 5v14"/></symbol>
+  <symbol id="stop" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="2" fill="currentColor"/></symbol>
+  <symbol id="sliders" viewBox="0 0 24 24"><path d="M3 7h4m5 0h9M3 17h9m5 0h4"/><circle cx="9.5" cy="7" r="2.5"/><circle cx="14.5" cy="17" r="2.5"/></symbol>
   <symbol id="play" viewBox="0 0 24 24"><path fill="currentColor" d="M6 4v16l13-8z"/></symbol>
   <symbol id="arrow" viewBox="0 0 24 24"><path d="M4 12h16m-6-6 6 6-6 6"/></symbol>
   <symbol id="look" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 5 5"/></symbol>
@@ -85,6 +87,13 @@
         <p class="footnote">Successful joins since directory startup exclude resumed sessions.</p>
       </section>
       <section class="card rooms">
+        <div class="section-head" id="limits" hidden>
+          <div>
+            <h2>Directory limits</h2>
+            <p id="limits-summary"></p>
+          </div>
+          <button id="edit-limits"><svg><use href="#sliders"/></svg>Edit limits</button>
+        </div>
         <div class="section-head" id="guest-hosting" hidden>
           <div>
             <h2>Player hosting <span id="hosting-status" class="badge"></span></h2>
@@ -100,7 +109,7 @@
           </div>
         </div>
         <div class="table-wrap">
-          <table><thead><tr><th>Room</th><th>Host</th><th>Status</th><th title="Directory to host round trip and last heartbeat">Host RTT</th><th>Tickets</th><th id="password-header">Password</th><th>Admissions</th></tr></thead><tbody id="rows"></tbody></table>
+          <table><thead><tr><th>Room</th><th>Host</th><th>Status</th><th title="Directory to host round trip and last heartbeat">Host RTT</th><th>Tickets</th><th id="password-header">Password</th><th>Controls</th></tr></thead><tbody id="rows"></tbody></table>
           <p class="empty" hidden id="no-rooms">No rooms match these filters.</p>
         </div>
         <p id="password-hint" class="footnote" hidden>To enable room passwords, initialize a private <code>room-passwords.json</code> file, set the top-level <code>password_dir</code> to its folder and restart RoomDirectory.</p>
@@ -118,6 +127,26 @@
   </div>
   <footer><span id="counters"></span><span>Hosts report connections separately from tickets issued.</span></footer>
 </main>
+<dialog id="limits-dialog" aria-labelledby="limits-title">
+  <form id="limits-form" method="dialog" autocomplete="off">
+    <h2 id="limits-title"><svg><use href="#sliders"/></svg>Edit directory limits</h2>
+    <p>Changes take effect immediately. Restarting the directory restores the limits from the TOML file.</p>
+    <div>
+      <label for="relay-kib-s">Relay bandwidth (KiB/s)</label>
+      <input id="relay-kib-s" type="number" inputmode="numeric" min="16" max="32768" step="1" required aria-describedby="relay-help">
+      <small id="relay-help">16–32,768 KiB/s shared across all relayed connections. Lower rates can disrupt active games.</small>
+    </div>
+    <div>
+      <label for="guest-idle-s">Empty room timeout (seconds)</label>
+      <input id="guest-idle-s" type="number" inputmode="numeric" min="5" max="86400" step="1" required aria-describedby="idle-help">
+      <small id="idle-help">5–86,400 seconds. Player-hosted rooms expire after this long without a remote player. The host doesn’t count.</small>
+    </div>
+    <div class="buttons">
+      <button type="button" id="cancel-limits">Cancel</button>
+      <button class="primary" id="save-limits">Apply limits</button>
+    </div>
+  </form>
+</dialog>
 <dialog id="password-dialog" aria-labelledby="password-title">
   <form id="password-form" method="dialog" autocomplete="off">
     <h2><svg><use href="#lock"/></svg><span id="password-title"></span></h2>
@@ -140,7 +169,7 @@
     </div>
   </form>
 </dialog>
-<dialog id="confirm" aria-labelledby="confirm-title">
+<dialog id="confirm" aria-labelledby="confirm-title" aria-describedby="confirm-message">
   <h2 id="confirm-title"></h2>
   <p id="confirm-message"></p>
   <div class="buttons"><button id="cancel">Cancel</button><button id="apply" class="primary"></button></div>

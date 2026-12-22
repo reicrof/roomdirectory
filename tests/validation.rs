@@ -193,3 +193,28 @@ fn guest_capacity_requires_an_ipv4_relay_and_has_a_hard_cap() {
     f.reject("guest_rooms=17\nrelay_port=42001\n", "up to 16");
     f.reject("guest_rooms=0\n", "at least one room");
 }
+
+#[test]
+fn live_limit_defaults_require_their_respective_service_and_are_bounded() {
+    let f = Fixture::new("limits");
+    f.reject(&format!("relay_kib_s=512\n{ROOM}"), "relay_kib_s requires");
+    f.reject(
+        &format!("guest_idle_s=90\nrelay_port=42001\n{ROOM}"),
+        "guest_idle_s requires",
+    );
+    for (rate, seconds, expected) in [
+        (15, 600, "relay_kib_s requires"),
+        (32769, 600, "relay_kib_s requires"),
+        (16, 4, "guest_idle_s requires"),
+        (16, 86401, "guest_idle_s requires"),
+        (16, 5, "reading TLS private key"),
+        (32768, 86400, "reading TLS private key"),
+    ] {
+        f.reject(
+            &format!(
+                "guest_rooms=1\nrelay_port=42001\nrelay_kib_s={rate}\nguest_idle_s={seconds}\n"
+            ),
+            expected,
+        );
+    }
+}

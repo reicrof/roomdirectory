@@ -16,7 +16,7 @@ from fieldwork import HOST, expect, stop
 from passwords import forward
 
 
-def check(directory, arena, root, stack, split, outage, full):
+def check(directory, arena, root, stack, split, outage, full, controls=False):
     cert = root / "directory.pem"
     subprocess.run([
         "openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
@@ -46,18 +46,18 @@ listen = '{HOST}:{admin_port}'
 token_file = 'admin.secret'
 """)
 
-    def admin(state=None, enabled=None, status=200):
+    def admin(state=None, action="hosting", status=200, **fields):
         headers = {"Authorization": "Bearer " + token}
         with closing(HTTPConnection(HOST, admin_port, timeout=4)) as conn:
             if state is None:
                 conn.request("GET", "/api/status", headers=headers)
             else:
                 headers.update({"Origin": f"http://{HOST}:{admin_port}", "Content-Type": "application/json"})
-                body = dict(instance=state["instance"], revision=state["revision"], enabled=enabled)
-                conn.request("POST", "/api/hosting", json.dumps(body), headers)
+                body = dict(instance=state["instance"], revision=state["revision"], **fields)
+                conn.request("POST", "/api/" + action, json.dumps(body), headers)
             response = conn.getresponse()
             data = response.read()
-        assert response.status == status and token.encode() not in data, (response.status, status)
+        assert response.status == status and token.encode() not in data, (action, response.status, status)
         if status == 200:
             return json.loads(data)
 
@@ -68,8 +68,8 @@ token_file = 'admin.secret'
     discovery = [arena, "--directory", HOST, "--directory-port", str(port),
                  "--directory-name", "directory.test", "--ca", cert]
 
-    def start(*args):
-        child = subprocess.Popen(args, cwd=root, env=env, stdout=subprocess.PIPE, bufsize=0)
+    def start(*args, stderr=None):
+        child = subprocess.Popen(args, cwd=root, env=env, stdout=subprocess.PIPE, stderr=stderr, bufsize=0)
         stack.callback(stop, child)
         return child
 
@@ -79,8 +79,8 @@ token_file = 'admin.secret'
         assert result.returncode and reason.lower() in result.stderr.lower(), (reason, result)
         assert "ROOM " not in result.stdout and "PLAYER " not in result.stdout, result
 
-    def join(host, code, seat, *route):
-        child = start(*discovery, "--bot", "--duel", "--code", code.lower(), *route, "--seconds", "6")
+    def join(host, code, seat, *route, seconds=6):
+        child = start(*discovery, "--bot", "--duel", "--code", code.lower(), *route, "--seconds", str(seconds))
         expect(child, f"PLAYER {seat} joined")
         expect(host, f"JOIN {seat}")
         return child
@@ -97,10 +97,10 @@ token_file = 'admin.secret'
             state = admin()
             rooms = state["rooms"]
             actual = {room["name"]: {p["peer"]: p["path"] for p in room["players"] or []} for room in rooms}
-            if actual == expected:
+            if actual == expected and not state["guest_hosting"]["reserved"]:
                 assert state["guest_hosting"] == dict(enabled=True, limit=2, active=len(expected), reserved=0)
                 assert all(room["mode"] == "guest" and room["online"] and room["port"] is None for room in rooms)
-                return
+                return state
             if time.monotonic() > deadline:
                 raise TimeoutError((expected, actual, state["guest_hosting"]))
             time.sleep(.2)
@@ -111,6 +111,55 @@ token_file = 'admin.secret'
     tcp.close()
     expect(start(directory, config), "DIRECTORY READY.*")
     verify({}, 1)
+    if controls:
+        def guest_host():
+            child = start(*discovery, "--host", "--bot", "--duel", "--seconds", "60", stderr=subprocess.PIPE)
+            return child, expect(child, r"ROOM ([A-Z]{4})")[1]
+
+        playing, first = guest_host()
+        assert verify({first: {}}, 3)["rooms"][0]["empty_s"] >= 0
+        player = join(playing, first, 1, "--route", "relay", seconds=60)
+        occupied = {first: {1: "relay"}}
+        verify(occupied, 5)
+        started = time.monotonic()
+        idle, second = guest_host()
+        before = verify({**occupied, second: {}}, 3)
+        assert before["limits"] == dict(relay_kib_s=32768, guest_idle_s=600)
+        rooms = {room["name"]: room for room in before["rooms"]}
+        assert rooms[first]["empty_s"] is None and rooms[second]["empty_s"] >= 0
+        room = rooms[first]["id"]
+
+        for rate, seconds in ((15, 5), (32769, 5), (256, 4), (256, 86401)):
+            admin(before, "limits", relay_kib_s=rate, guest_idle_s=seconds, status=400)
+        admin(before, "limits", relay_kib_s=256, status=400)
+        admin(before, "limits", guest_idle_s=5, status=400)
+        assert admin()["limits"] == before["limits"]
+        limits = dict(relay_kib_s=256, guest_idle_s=5)
+        changed = admin(before, "limits", **limits)
+        assert changed["limits"] == limits and changed["revision"] > before["revision"]
+        admin(before, "limits", **before["limits"], status=409)
+        admin(before, "terminate", room=room, status=409)
+
+        # Both games have a local pilot. Only the remote player prevents expiry.
+        out, err = idle.communicate(timeout=10)
+        assert idle.returncode and b"Room expired after inactivity" in err, (out, err)
+        assert time.monotonic() - started >= 5
+        current = verify(occupied, 4)
+        assert current["limits"] == limits and current["rooms"][0]["empty_s"] is None
+        assert player.poll() is None and playing.poll() is None
+        refused("Room code not found", "--code", second)
+        print("PASS  Live limits, stale revisions and idle expiry with another room relaying", flush=True)
+
+        ended = admin(current, "terminate", room=room)
+        assert ended["revision"] > current["revision"]
+        out, err = playing.communicate(timeout=5)
+        assert playing.returncode and b"Room ended by administrator" in err, (out, err)
+        verify({}, 4)
+        refused("Room code not found", "--code", first)
+        # Closing the relay may prevent delivery of the game's final QUIC packet.
+        stop(player)
+        print("PASS  Administrator ended the occupied guest room and retired its invitation")
+        return
     if full:
         host = start(*discovery, "--host", "--bot", "--duel", "--seconds", "12")
         code = expect(host, r"ROOM ([A-Z]{4})")[1]
@@ -138,7 +187,7 @@ token_file = 'admin.secret'
         expect(guest, "PLAYER 1 joined")
         expect(host, "JOIN 1")
         verify({code: {1: "relay"}}, 5)
-        admin(admin(), False)
+        admin(admin(), enabled=False)
         blocked_host.set()
         blocked_game.set()
         deadline = time.monotonic() + 7
@@ -151,7 +200,7 @@ token_file = 'admin.secret'
         expect(guest, "PLAYER 1 resumed")
         expect(host, "RESUMED 1")
         assert not admin()["guest_hosting"]["enabled"]
-        admin(admin(), True)
+        admin(admin(), enabled=True)
         verify({code: {1: "relay"}}, 4)
         # A second player sees an explicit end instead of retrying the dead match.
         late = start(*discovery, "--bot", "--code", code, "--seconds", "30")
@@ -168,15 +217,15 @@ token_file = 'admin.secret'
     first = expect(playing, r"ROOM ([A-Z]{4})")[1]
     online = admin()
     assert online["guest_hosting"]["active"] == 1
-    paused = admin(online, False)
+    paused = admin(online, enabled=False)
     assert paused["guest_hosting"] == dict(enabled=False, limit=2, active=1, reserved=0)
-    admin(online, True, status=409)
+    admin(online, enabled=True, status=409)
     refused("disabled", "--host")
     # A pause only gates new hosts. Existing invitations must still work.
     guest = join(playing, first, 1)
     relayed = join(playing, first, 2, "--route", "relay")
     refused("Room full", "--code", first)
-    assert admin(paused, True)["guest_hosting"]["enabled"]
+    assert admin(paused, enabled=True)["guest_hosting"]["enabled"]
 
     dedicated = start(*discovery, "--host", "--server", "--bind", HOST, "--seconds", "8")
     second = expect(dedicated, r"ROOM ([A-Z]{4})")[1]
@@ -210,9 +259,11 @@ if __name__ == "__main__":
     cases = parser.add_mutually_exclusive_group()
     cases.add_argument("--full", action="store_true", help="Play with fifteen relayed guests")
     cases.add_argument("--outage", action="store_true", help="Test disconnect and resume on the shared port")
+    cases.add_argument("--controls", action="store_true", help="Change live limits, expire idle rooms and end a game")
     args = parser.parse_args()
     if args.outage and args.split_port:
         parser.error("--outage requires the shared UDP port")
     os.umask(0o077)
     with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
-        check(args.directory.resolve(), args.arena.resolve(), Path(tmp).resolve(), stack, args.split_port, args.outage, args.full)
+        check(args.directory.resolve(), args.arena.resolve(), Path(tmp).resolve(), stack,
+              args.split_port, args.outage, args.full, args.controls)

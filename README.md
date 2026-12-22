@@ -37,7 +37,9 @@ example shares the IPv4 discovery port on the Pi.
 ```toml
 listen = "0.0.0.0:42001"
 relay_port = 42001
+relay_kib_s = 32768
 guest_rooms = 4
+guest_idle_s = 600
 ```
 
 Set `guest_rooms` to 1–16 or leave it at zero to disable hosting.
@@ -62,9 +64,16 @@ the directory and use hole punching with relay fallback.
   rooms. Public hosting can consume the Pi's relay bandwidth.
 - Each source IPv4 address can hold two rooms and make four new hosting
   attempts per ten seconds. Friends behind one router share these limits.
-- Temporary rooms expire after 24 hours. Quitting ends the match. After a
-  lost control connection the directory holds the code for 30 seconds for
-  that same host session. A directory restart clears temporary assignments.
+- An issued player-hosted room expires after **10 minutes empty** by default.
+  The timer starts when the directory issues the code. It stops while the
+  host reports any connected remote players and starts over when the last
+  one leaves. The local host, unclaimed tickets and disconnected players'
+  reserved seats don't count. The optional `guest_idle_s` requires
+  `guest_rooms` above zero and accepts 5–86,400 seconds. Dedicated hosts
+  are exempt. The timeout works even with the dashboard disabled.
+- Temporary rooms last at most 24 hours. Quitting ends the match. If the
+  host loses its control connection, the directory holds the code for up to
+  30 seconds for that same session. A restart clears temporary assignments.
 - **Player hosting** in the dashboard pauses new hosts until resumed or
   the service restarts. Existing rooms still accept joins and reconnects.
   Use the room's admission control to pause new joins separately.
@@ -162,13 +171,17 @@ the Pi. Existing direct and punched connections survive directory outages.
 A relayed connection can resume after a brief interruption on the same
 mapping. Losing the mapping or restarting the relay requires joining again.
 
+With `relay_port` enabled, the optional top-level `relay_kib_s` sets the total
+forwarding budget across rooms and directions. It accepts 16–32,768 KiB/s
+and defaults to 32,768 KiB/s (32 MiB/s). Forwarding counts the 20-byte relay
+header on every datagram. Direct and punched game traffic bypasses this budget.
+
 The directory accepts 32 pending or active pairs per room and 512 total.
-Each direction has a limit of 512 packets and 256 KiB per second. The service
-limit is 65,536 packets and 32 MiB per second, with a one-second burst.
-The limits bound forwarding and do not predict actual Pi throughput. Pairs
-with no two-way traffic expire after 15 seconds. Active pairs expire after
-90 seconds of inactivity in either direction. Normal exits release the slot
-early. Each relayed datagram adds 20 bytes.
+Each direction still has a limit of 512 packets and 256 KiB per second.
+The whole relay can forward up to 65,536 packets per second. Each limit
+allows a one-second burst. The relay drops excess packets. Pairs with no
+two-way traffic expire after 15 seconds. Active pairs expire after 90 seconds
+of inactivity in either direction. Normal exits release the slot early.
 
 ## Other room types
 
@@ -206,7 +219,8 @@ shown above. The service records only the generated code before publishing
 it. A disconnect or a directory restart preserves that assignment. This
 prevents a second party from claiming a live match. An explicit host QUIT
 releases it. After a crash or a lost QUIT, a replacement host using the
-same key inherits the code. To retire it manually, stop that game server and
+same key inherits the code. Ending a live room in the dashboard releases its
+assignment. To retire an offline assignment manually, stop that game server and
 the directory, confirm the match has ended, archive that lease file, then
 restart both. Never clear a lease while the match is live.
 
@@ -290,6 +304,39 @@ resume preserves individual pauses. Current matches and tickets that have
 already been issued stay valid. These controls, the last 100 events and
 ten minutes of two-second samples reset on process restart. A stale action
 is rejected if another operator, host change or restart has changed its target.
+
+### Change limits or end a room
+
+**Edit limits** changes the relay budget for existing and new connections
+and the empty-room timeout for player hosts. Lowering the timeout immediately
+ends any online player-hosted room that has already been empty that long.
+Changes last until restart. Set `relay_kib_s` and `guest_idle_s` in the TOML
+file to choose startup values.
+
+Choose **End** on a room and confirm **End room** to remove its listing and
+stop all its relay traffic immediately. The action affects only that room.
+
+- For a player host, this retires the code and frees the slot, even if the
+  directory was holding it for a reconnect.
+- For a dedicated host, this blocks registration until you **Resume** that
+  room's admissions or restart the directory. Resuming all admissions leaves
+  the individual pause in place. Restart the game server if it has stopped.
+
+The stock host stops the match when it receives the end notice. The directory
+cannot force a modified host to close direct or punched connections. Relayed
+players can see a timeout because the relay is already closed when the host
+sends its final disconnect.
+
+For automation, send the admin token as a Bearer token on each request.
+Read `GET /api/status` first. Include its current `instance` and `revision`
+in each JSON object below and use `Content-Type: application/json`. On a
+409 conflict, fetch the status again and verify the target before retrying.
+
+| Request | Additional required JSON fields |
+| --- | --- |
+| `POST /api/limits` | Copy both `relay_kib_s` and `guest_idle_s` from the status response's `limits` object into the top level of the request. Use integers for enabled features and keep disabled ones at JSON `null`. At least one feature must be enabled. |
+| `POST /api/terminate` | Set `room` to the one-based integer `id` of one online or reconnecting room from the `rooms` array. Omitting it or sending `null` is invalid. |
+| `POST /api/admission` | To let an ended dedicated host register again, send its numeric `room` and `"paused": false`. |
 
 ## Optional room passwords
 
@@ -375,6 +422,8 @@ to build both executables outside your existing checkout.
 ```sh
 cargo test --locked -- --include-ignored
 python3 -B tests/hosting.py target/release/room-directory /path/to/arena
+python3 -B tests/hosting.py target/release/room-directory /path/to/arena --controls
+python3 -B tests/admin.py target/release/room-directory /path/to/arena --controls
 python3 -B tests/hosting.py target/release/room-directory /path/to/arena --outage
 python3 -B tests/hosting.py target/release/room-directory /path/to/arena --full
 # Linux. Test a partial path failure, relay blackout and 16 players.

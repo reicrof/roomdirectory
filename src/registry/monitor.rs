@@ -75,6 +75,7 @@ impl Slot {
             .name
             .as_deref()
             .or_else(|| self.live.as_ref().filter(|l| !l.creating)?.code.as_deref())
+            .or_else(|| self.lease.as_ref().map(|lease| lease.code.as_str()))
     }
 
     fn status(&self, index: usize, protected: bool) -> Value {
@@ -93,6 +94,8 @@ impl Slot {
             "mode": mode, "host":if self.guest { "Player" } else { &self.room.host },
             "port":(!self.guest).then_some(self.room.port),
             "online":live.is_some(), "paused":self.paused, "issued": self.issued,
+            "reserved":self.guest && live.is_none(),
+            "empty_s":self.lease.as_ref().and_then(|l| l.empty_since).map(|since|since.elapsed().as_secs()),
             "paths":live.and_then(|l| l.paths).map(|paths| by_path(|i| json!(paths[i].map(|p| p.active)))),
             "players":live.and_then(|l| l.players.as_ref()).map(|list| list.iter().map(Player::status).collect::<Vec<_>>()),
             "protected":protected, "failed_passwords":self.failed_passwords,
@@ -116,18 +119,28 @@ fn by_path(mut value: impl FnMut(usize) -> Value) -> Value {
 
 impl Registration {
     pub fn wants_paths(&self) -> bool {
+        let reg = self.dir.borrow();
+        reg.monitor.is_some() || reg.slots[self.index].guest
+    }
+
+    pub fn wants_players(&self) -> bool {
         self.dir.borrow().monitor.is_some()
     }
 
     pub fn heartbeat(&self, rtt: Duration, paths: Option<Paths>) -> Result<(), Error> {
         let mut reg = self.dir.borrow_mut();
         let Registry { slots, monitor, .. } = &mut *reg;
-        let live = slots[self.index].live.as_mut().ok_or(Error::Expired)?;
+        let slot = &mut slots[self.index];
+        let live = slot.live.as_mut().ok_or(Error::Expired)?;
         if let Some(report) = paths {
-            let m = monitor.as_mut().ok_or(Error::Malformed)?;
+            if monitor.is_none() && !slot.guest {
+                return Err(Error::Malformed);
+            }
             // Hosts count new admissions from zero on each registration. Repeated
             // samples and clients already playing when a host relists add no joins.
-            let mut totals = m.joins;
+            let mut totals = monitor
+                .as_ref()
+                .map_or([None; PATH_NAMES.len()], |m| m.joins);
             for (i, path) in report.iter().enumerate() {
                 let prior = live.paths.and_then(|prev| prev[i]);
                 if live.paths.is_some() && prior.is_some() != path.is_some() {
@@ -141,7 +154,17 @@ impl Registration {
                     *totals[i].get_or_insert(0) += u64::from(delta);
                 }
             }
-            m.joins = totals;
+            if let Some(m) = monitor {
+                m.joins = totals;
+            }
+            // A host's local player never occupies a network seat.
+            if let Some(lease) = &mut slot.lease {
+                if report.iter().flatten().any(|p| p.active != 0) {
+                    lease.empty_since = None;
+                } else {
+                    lease.empty_since.get_or_insert(Instant::now());
+                }
+            }
         } else if live.paths.is_some() {
             return Err(Error::Malformed);
         }
@@ -155,6 +178,9 @@ impl Registration {
 
     pub fn players(&self, players: Vec<Player>) -> Result<(), Error> {
         let mut reg = self.dir.borrow_mut();
+        if reg.monitor.is_none() {
+            return Err(Error::Malformed);
+        }
         let live = reg.slots[self.index].live.as_mut().ok_or(Error::Expired)?;
         let paths = live.paths.ok_or(Error::Malformed)?;
         let mut counts = [0usize; PATH_NAMES.len()];
@@ -252,10 +278,16 @@ impl Registry {
         }
     }
 
-    pub(super) fn disconnected(&mut self, index: usize) {
+    pub(super) fn disconnected(&mut self, index: usize, reason: Option<Error>) {
         if let Some(m) = &mut self.monitor {
             m.revision += 1;
-            self.event(Some(index), "offline", "Host disconnected");
+            let message = match reason {
+                Some(Error::Terminated) => "Room ended by administrator",
+                Some(Error::Idle) => "Room expired after inactivity",
+                Some(Error::HostExpired) => "Room reservation expired",
+                _ => "Host disconnected",
+            };
+            self.event(Some(index), "offline", message);
         }
     }
 
@@ -288,7 +320,8 @@ impl Registry {
         // The offer may have completed after disconnect. Don't attribute that
         // ticket or error to a different player who now occupies this slot.
         let slot = &self.slots[index];
-        let current = !slot.guest || name.is_some() && slot.display_name() == name;
+        let current =
+            !slot.guest || slot.live.is_some() && name.is_some() && slot.display_name() == name;
         self.admission(current.then_some(index), name.is_none(), result);
     }
 
@@ -336,6 +369,8 @@ impl Registry {
                     Error::Full => "Room full",
                     Error::Locked => "Admissions locked",
                     Error::HostExpired => "Temporary room expired",
+                    Error::Terminated => "Room ended by administrator",
+                    Error::Idle => "Room expired after inactivity",
                     Error::HostingDisabled => "Player hosting disabled",
                     Error::Denied => "Request denied",
                     Error::Expired => "Request expired",
@@ -362,22 +397,25 @@ impl Registry {
             .filter_map(|(i, s)| {
                 if s.guest {
                     if s.live.is_none() {
-                        reserved += usize::from(s.lease.is_some());
-                        return None;
+                        s.lease.as_ref()?;
+                        reserved += 1;
+                    } else {
+                        active += 1;
                     }
-                    active += 1;
                 }
                 Some(s.status(i, !s.guest && self.protected(i)))
             })
             .collect();
         json!({"passwords_enabled":self.passwords.is_some(), "instance":m.instance,"revision":m.revision,"paused":self.paused,
+               "limits":{"relay_kib_s": self.relay.as_ref().map(|r|r.limit_kib_s()),
+                         "guest_idle_s":(self.guest_limit>0).then_some(self.guest_idle_s)},
                "guest_hosting":{"enabled": self.guest_enabled, "limit": self.guest_limit, "active":active, "reserved":reserved},
                "time":now(),"uptime_s":uptime,"rooms":rooms,"totals":m.totals,
                "paths":m.paths(&self.slots),"events":m.events,"sample_s":SAMPLE_SECONDS,
                "series":m.series(uptime/SAMPLE_SECONDS)})
     }
 
-    pub(super) fn current(&self, instance: &str, revision: u64) -> bool {
+    pub(crate) fn current(&self, instance: &str, revision: u64) -> bool {
         self.monitor
             .as_ref()
             .is_some_and(|m| m.instance == instance && m.revision == revision)
@@ -420,6 +458,49 @@ impl Registry {
         true
     }
 
+    pub fn terminate(&mut self, instance: &str, revision: u64, room: usize) -> bool {
+        if !self.current(instance, revision) {
+            return false;
+        }
+        let Some(index) = room.checked_sub(1) else {
+            return false;
+        };
+        if !self
+            .slots
+            .get(index)
+            .is_some_and(|slot| slot.live.is_some() || slot.lease.is_some())
+        {
+            return false;
+        }
+        self.close_listing(index, Some(Error::Terminated));
+        true
+    }
+
+    // The caller holds the validated revision through this synchronous update.
+    // Check both controls before mutating either. A disabled service requires null.
+    pub fn set_limits(&mut self, rate: Option<u32>, idle: Option<u32>) -> bool {
+        if rate.is_some() != self.relay.is_some()
+            || idle.is_some() != (self.guest_limit > 0)
+            || (rate.is_none() && idle.is_none())
+            || idle.is_some_and(|seconds| !crate::config::IDLE_RANGE.contains(&seconds))
+        {
+            return false;
+        }
+        if let (Some(relay), Some(rate)) = (&self.relay, rate)
+            && !relay.set_limit_kib_s(rate)
+        {
+            return false;
+        }
+        if let Some(seconds) = idle {
+            self.set_guest_timeout(seconds);
+        }
+        if let Some(m) = &mut self.monitor {
+            m.revision += 1;
+            self.event(None, "control", "Directory limits updated");
+        }
+        true
+    }
+
     pub fn set_paused(
         &mut self,
         instance: &str,
@@ -439,6 +520,9 @@ impl Registry {
             };
             if slot.guest && slot.live.is_none() {
                 return false;
+            }
+            if !paused {
+                slot.terminated = false;
             }
             slot.paused = paused;
             Some(id - 1)
@@ -509,8 +593,10 @@ fn temporary_rooms_have_private_endpoints_and_stable_admin_targets() {
     let offline = snapshot();
     assert_eq!(offline["guest_hosting"]["active"], 1);
     assert_eq!(offline["guest_hosting"]["reserved"], 1);
-    assert_eq!(offline["rooms"].as_array().unwrap().len(), 1);
-    let row = &offline["rooms"][0];
+    assert_eq!(offline["rooms"].as_array().unwrap().len(), 2);
+    assert_eq!(offline["rooms"][0]["reserved"], true);
+    assert!(!offline.to_string().contains("192.0.2."));
+    let row = &offline["rooms"][1];
     assert_eq!(row["id"], b.index + 1);
     assert_eq!(row["mode"], "guest");
     assert_eq!(row["host"], "Player");
@@ -524,7 +610,7 @@ fn temporary_rooms_have_private_endpoints_and_stable_admin_targets() {
     // A late response for a former occupant must not identify the new host.
     reg.admission_for(b.index, Some("PREVIOUS"), Err(Error::Expired));
     let state = reg.snapshot();
-    assert_eq!(state["rooms"][0]["paused"], true);
+    assert_eq!(state["rooms"][1]["paused"], true);
     assert_eq!(state["totals"]["denied"], 1);
     assert!(state["events"][0]["name"].is_null());
     assert!(state["events"][0]["room"].is_null());
@@ -532,11 +618,11 @@ fn temporary_rooms_have_private_endpoints_and_stable_admin_targets() {
     drop(b);
     let back = guest(2);
     assert_eq!(row["name"], back.listed.as_deref().unwrap());
-    assert_eq!(snapshot()["rooms"][0]["paused"], true);
+    assert_eq!(snapshot()["rooms"][1]["paused"], true);
     back.quit();
     drop(back);
     let _next = guest(3);
-    assert_eq!(snapshot()["rooms"][0]["paused"], false);
+    assert_eq!(snapshot()["rooms"][1]["paused"], false);
 }
 
 #[test]

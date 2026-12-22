@@ -52,6 +52,16 @@ pauses new rooms until resumed or restarted. Current matches can continue.
 Each IP can hold two rooms and make four new requests per ten seconds.
 Anyone with the four letters can join, so budget for relay traffic.
 
+You can set two optional limits above `[admin]` and `[[rooms]]` in the same
+file. The values shown are the defaults.
+
+| Setting | When to use it | Allowed values |
+| --- | --- | --- |
+| `relay_kib_s = 32768` | Only with `relay_port`. All relayed games share the forwarding budget in both directions. | 16–32,768 KiB/s |
+| `guest_idle_s = 600` | Only with `guest_rooms` above zero. Ends empty player-hosted rooms. | 5–86,400 seconds |
+
+Validate the file before restarting the service.
+
 ```sh
 sudo -u room-directory /usr/local/bin/room-directory --check /etc/room-directory/directory.toml &&
   sudo systemctl restart room-directory
@@ -61,7 +71,10 @@ For player-hosted rooms, launch the updated game with
 `--directory YOUR_HOSTNAME --ca directory.pem` and choose **Host Game**.
 Share the four letters with friends using the same launch options.
 They can enter the code and press **Enter**. No game server key or
-router change is needed on their end. Rooms expire after 24 hours.
+router change is needed on their end. The empty-room timer starts when a code
+is issued and again when the host reports the last remote player has left.
+The local host doesn't count. Even an occupied player-hosted room expires
+after 24 hours. Dedicated hosts have no empty-room timeout.
 
 Keep the admin port private. For configured servers, add `--route auto` to both the Linux server
 and each new player. Use `--route relay` on a player to test forwarding.
@@ -403,6 +416,16 @@ admin port at the router or expose it through a public web proxy.
   applies only to that configured host, including its alias or future code.
   Global resume preserves individual pauses. Pausing leaves existing players,
   previously issued tickets and direct reconnects alone.
+- **Edit limits** applies the new relay budget to active connections. A shorter
+  timeout immediately ends online player-hosted rooms already empty that long.
+  Restarting the service restores the values in `directory.toml`.
+- **End** removes one listing and stops its relay traffic immediately. It
+  frees a player-hosted slot even during the reconnect window. A dedicated
+  host cannot register again until you **Resume** admissions on its row or
+  restart the directory. You may also need to restart the game server.
+  The stock host stops on receipt of the notice. A modified host could keep
+  direct connections open. Relayed players may time out because the relay
+  can no longer forward the final disconnect.
 - A directory restart resets statistics and all pauses. Named rooms and
   saved assignments keep their existing rules. If the directory changes
   while a confirmation is open, review the refreshed state and retry.

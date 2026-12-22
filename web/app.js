@@ -3,6 +3,7 @@
   const $ = id => document.getElementById(id);
   const svgNS = "http://www.w3.org/2000/svg";
   const pollMs = 2000;
+  const staleMessage = "The directory changed. Review the latest settings and rooms before trying again.";
   let key, state, poll, session = 0, pending, request, toast;
   let minutes = 1, pointer, eventKey, rows = new Map();
   const fmt = n => n.toLocaleString();
@@ -59,7 +60,7 @@
 
   // Never cache the credential. Abort an outstanding poll before a mutation,
   // and ignore responses belonging to an earlier tab session.
-  async function update(change) {
+  async function update(url = "/api/status", change) {
     if (!key) return;
     clearTimeout(poll);
     request?.abort();
@@ -68,8 +69,9 @@
     const timer = setTimeout(() => controller.abort(), 6000);
     const headers = { Authorization: "Bearer " + key };
     const options = { signal: controller.signal, headers, cache: "no-store", redirect: "error" };
-    const passwordChange = change && "password" in change;
-    const hostingChange = change && "enabled" in change;
+    const passwordChange = url === "/api/password";
+    // Ending a temporary room removes it from the returned snapshot.
+    const scope = change?.room == null ? "Directory" : label(roomById(change.room));
     const previousFocus = document.activeElement;
     if (change) {
       headers["Content-Type"] = "application/json";
@@ -78,14 +80,17 @@
       setEnabled(false);
     }
     try {
-      const url = passwordChange ? "/api/password" : hostingChange ? "/api/hosting"
-        : change ? "/api/admission" : "/api/status";
       const response = await fetch(url, options);
       if (id !== session || controller !== request) return;
       if (response.status === 401) return signOut("Check your admin token and try again.");
       if (response.status === 429) return signOut("Too many attempts. Try again in 10 seconds.");
       if (response.status === 409) {
-        notify("The directory changed. Review the updated rooms and try again.");
+        notify(staleMessage);
+        return update();
+      }
+      if (change && !response.ok && (url === "/api/limits" || url === "/api/terminate")) {
+        notify(url === "/api/limits" ? "Couldn’t apply the limits. Check the values and try again."
+          : "Couldn’t end " + scope + ". Check the room’s status and try again.");
         return update();
       }
       if (passwordChange && !response.ok) {
@@ -101,7 +106,7 @@
         closeDialogs();
         rows.clear();
         $("rows").replaceChildren();
-        notify("Directory restarted. Counters and admission controls have reset.");
+        notify("Directory restarted. Counters, admission controls and limits have reset.");
       }
       state = data;
       $("login").hidden = true;
@@ -114,9 +119,10 @@
       render();
       setEnabled(true);
       if (change) {
-        const scope = change.room ? label(roomById(change.room)) : "Directory";
         if (document.activeElement === document.body) previousFocus.focus({ preventScroll:true });
-        if (hostingChange) notify(change.enabled ? "Player hosting resumed." : "New player-hosted rooms paused.");
+        if (url === "/api/terminate") notify(scope + " ended.");
+        else if (url === "/api/limits") notify("Directory limits updated until restart.");
+        else if (url === "/api/hosting") notify(change.enabled ? "Player hosting resumed." : "New player-hosted rooms paused.");
         else if (passwordChange) notify(scope + (change.password === null ? " password removed." : " password saved."));
         else notify(scope + (change.paused ? " admissions paused." : data.paused
           ? " will reopen with the directory." : " admissions resumed."));
@@ -130,6 +136,7 @@
       $("mode").textContent = "Last known state";
       closeDialogs();
       if (passwordChange) notify("Couldn’t confirm the password change. Check the host after reconnecting.");
+      else if (change) notify("Couldn’t confirm the change. Check the directory after reconnecting.");
       setEnabled(false);
     } finally {
       clearTimeout(timer);
@@ -141,9 +148,11 @@
   }
 
   function setEnabled(enabled) {
-    $("global").disabled = $("hosting").disabled = !enabled;
+    $("global").disabled = $("hosting").disabled = $("edit-limits").disabled = !enabled;
     for (const row of rows.values()) {
-      row.action.disabled = !enabled;
+      const {mode, online, reserved} = row.room;
+      row.action.disabled = !enabled || (mode === "guest" && !online);
+      row.end.disabled = !enabled || !(online || reserved);
       if (row.password) row.password.disabled = !enabled;
     }
   }
@@ -171,7 +180,7 @@
   function confirmChange(room) {
     const paused = !(room || state).paused;
     const action = paused ? "Pause" : "Resume";
-    pending = { ...target(room), paused };
+    pending = { url: "/api/admission", ...target(room), paused };
     $("confirm-title").textContent = action + " " + (room ? label(room) : "all admissions") + "?";
     $("confirm-message").textContent = room
       ? paused ? "Block new tickets for this host. Players already in the match can keep playing."
@@ -185,13 +194,51 @@
   $("global").onclick = () => confirmChange(null);
   $("hosting").onclick = () => {
     const enabled = !state.guest_hosting.enabled;
-    pending = { instance: state.instance, revision: state.revision, enabled };
+    pending = { url: "/api/hosting", instance: state.instance, revision: state.revision, enabled };
     $("confirm-title").textContent = enabled ? "Allow player hosting?" : "Pause player hosting?";
     $("confirm-message").textContent = enabled
       ? "Anyone with the game can create a temporary room when admissions are open, up to the configured limit."
       : "Stop issuing new rooms to players until you resume hosting or restart the directory. Existing rooms keep their admission settings.";
     $("apply").textContent = enabled ? "Allow" : "Pause";
     $("confirm").showModal();
+  };
+
+  function confirmEnd(room) {
+    pending = { url: "/api/terminate", ...target(room) };
+    $("confirm-title").textContent = "End " + label(room) + "?";
+    $("confirm-message").textContent = "Relay traffic for this room stops immediately. Direct connections may continue. " +
+      (room.mode === "guest" ? "The host loses this room code and can’t reclaim it."
+        : "Admissions stay paused until you resume them. You may need to restart the host.");
+    $("apply").textContent = "End room";
+    $("apply").classList.add("danger");
+    $("confirm").showModal();
+  }
+
+  const relayInput = $("relay-kib-s"), idleInput = $("guest-idle-s");
+  $("edit-limits").onclick = () => {
+    const {relay_kib_s, guest_idle_s} = state.limits;
+    pending = { url: "/api/limits", instance: state.instance, revision: state.revision, relay_kib_s, guest_idle_s };
+    for (const [input, value] of [[relayInput, pending.relay_kib_s], [idleInput, pending.guest_idle_s]]) {
+      input.disabled = input.parentElement.hidden = value == null;
+      input.value = value ?? "";
+    }
+    $("limits-dialog").showModal();
+  };
+  $("limits-form").onsubmit = event => {
+    event.preventDefault();
+    const relay_kib_s = relayInput.disabled ? null : relayInput.valueAsNumber;
+    const guest_idle_s = idleInput.disabled ? null : idleInput.valueAsNumber;
+    const change = { ...pending, relay_kib_s, guest_idle_s };
+    if (relay_kib_s === pending.relay_kib_s && guest_idle_s === pending.guest_idle_s) return closeDialogs();
+    if (guest_idle_s < pending.guest_idle_s) {
+      $("limits-dialog").close();
+      pending = change;
+      $("confirm-title").textContent = "Shorten the empty room timeout?";
+      $("confirm-message").textContent = "Player-hosted rooms already empty for " + fmt(guest_idle_s) +
+        " seconds or more can end immediately. Their hosts will lose the room codes.";
+      $("apply").textContent = "Apply limits";
+      $("confirm").showModal();
+    } else applyChange(change);
   };
 
   const passwordInput = $("password");
@@ -203,6 +250,8 @@
   function closeDialogs() {
     pending = null;
     $("confirm").close();
+    $("apply").classList.remove("danger");
+    $("limits-dialog").close();
     $("password-dialog").close();
     passwordInput.value = "";
     passwordInput.type = "password";
@@ -211,17 +260,22 @@
     passwordFeedback("");
     $("password-title").textContent = $("password-scope").textContent = "";
   }
-  $("cancel").onclick = $("cancel-password").onclick = closeDialogs;
-  $("confirm").oncancel = $("password-dialog").oncancel = closeDialogs;
-  function applyChange(change) {
+  $("cancel").onclick = $("cancel-password").onclick = $("cancel-limits").onclick = closeDialogs;
+  $("confirm").oncancel = $("password-dialog").oncancel = $("limits-dialog").oncancel = closeDialogs;
+  function applyChange({url, ...change}) {
     closeDialogs();
-    update(change);
+    if (change.instance !== state.instance || change.revision !== state.revision ||
+        (change.room != null && !roomById(change.room))) {
+      notify(staleMessage);
+      return;
+    }
+    update(url, change);
   }
   $("apply").onclick = () => applyChange(pending);
 
   function editPassword(room) {
     // Keep the revision the operator saw, even if a poll updates the table.
-    pending = target(room);
+    pending = { url: "/api/password", ...target(room) };
     $("password-title").textContent = (room.protected ? "Change" : "Set") + " password for " + label(room);
     const scope = room.mode === "pool" ? "create or join a room on this host."
       : room.alias ? "join with " + room.name + " or its alias " + room.alias + "."
@@ -307,6 +361,15 @@
     }
   }
 
+  function renderLimits() {
+    const {relay_kib_s, guest_idle_s} = state.limits ?? {};
+    const summary = [];
+    if (relay_kib_s != null) summary.push("Relay " + fmt(relay_kib_s) + " KiB/s");
+    if (guest_idle_s != null) summary.push("Empty player-hosted rooms expire after " + fmt(guest_idle_s) + " s");
+    $("limits").hidden = !summary.length;
+    $("limits-summary").textContent = summary.join(" · ");
+  }
+
   function renderHosting() {
     const hosting = state.guest_hosting;
     $("guest-hosting").hidden = $("guest-filter").hidden = !hosting?.limit;
@@ -331,7 +394,9 @@
     const cells = Array.from({ length: 7 }, () => tr.insertCell());
     const action = el("button", null, "action");
     action.onclick = () => confirmChange(roomById(id));
-    cells[6].append(action);
+    const end = el("button", "End", "end-room");
+    end.onclick = () => confirmEnd(roomById(id));
+    cells[6].append(action, end);
     let password, failures;
     if (mode === "guest") {
       cells[5].textContent = "—";
@@ -352,7 +417,7 @@
     pings.append(el("b", "Player ping"), players);
     cell.append(pings);
     $("rows").append(tr, detail);
-    const row = { tr, cells, action, password, failures, detail, players };
+    const row = { tr, cells, action, end, password, failures, detail, players };
     rows.set(id, row);
     return row;
   }
@@ -388,6 +453,7 @@
     let visible = 0;
     for (const r of state.rooms) {
       const row = rows.get(r.id) || roomRow(r);
+      row.room = r;
       const fields = [label(r), r.alias, r.host, r.port, r.mode].join(" ").toLowerCase();
       const show = fields.includes(query) && (filter === "all" ||
         (filter === "online" && r.online) || (filter === "offline" && !r.online) ||
@@ -402,6 +468,7 @@
       if (row.name !== label(r)) {
         row.name = label(r);
         const code = el(r.name ? "button" : "strong", label(r));
+        row.code = r.name ? code : null;
         if (r.name) {
           code.className = "room-code";
           code.title = "Copy " + r.name;
@@ -418,9 +485,10 @@
         if (r.mode === "guest") host.textContent = "Player";
         else host.replaceChildren(r.host.includes(":") ? "[" + r.host + "]" : r.host, el("span", ":" + r.port));
       }
+      if (row.code) row.code.disabled = r.mode === "guest" && !r.online;
       const locked = state.paused || r.paused;
       const badge = el("span", null, "badge" + (!r.online ? " off" : locked ? " hold" : ""));
-      badge.append(el("i"), !r.online ? "Offline" : locked ? "Paused" : r.creating ? "Starting" :
+      badge.append(el("i"), r.reserved ? "Reconnecting" : !r.online ? "Offline" : locked ? "Paused" : r.creating ? "Starting" :
         r.mode === "pool" && !r.name ? "Waiting" : "Online");
       status.replaceChildren(badge);
       let total = 0;
@@ -428,19 +496,24 @@
         if (r.paths) {
           const supported = paths.filter(p => r.paths[p.key] != null);
           total = supported.reduce((sum, p) => sum + r.paths[p.key], 0);
-          const clients = el("small", fmt(total) + (total === 1 ? " client" : " clients"));
-          clients.title = supported.map(p => p.name + " " + fmt(r.paths[p.key])).join(" · ");
-          status.append(clients);
+          if (r.empty_s == null) {
+            const clients = el("small", fmt(total) + (total === 1 ? " client" : " clients"));
+            clients.title = supported.map(p => p.name + " " + fmt(r.paths[p.key])).join(" · ");
+            status.append(clients);
+          }
         }
         const age = Math.floor(r.heartbeat_ms / 1000);
         link.replaceChildren(r.rtt_ms === null ? "Sampling" : r.rtt_ms.toFixed(1) + " ms",
           el("small", age === 0 ? "Just now" : age + " s ago"));
         link.title = "Round trip to host · Online for " + clock(r.online_s) + " · Last heartbeat " + age + " s ago";
       } else { link.textContent = "—"; link.title = "Host disconnected"; }
+      if (r.empty_s != null) status.append(el("small", "Empty " + fmt(r.empty_s) + " s"));
       renderPlayers(row, r, total);
       issued.textContent = fmt(r.issued);
       actionButton(row.action, r.paused, label(r));
-      row.action.title = "Controls this host only";
+      row.action.title = r.reserved ? "Waiting for the host to reconnect" : "Controls this host only";
+      row.end.title = "End room " + label(r);
+      row.end.setAttribute("aria-label", row.end.title);
       const button = row.password;
       if (!button) continue;
       button.classList.toggle("protected", r.protected);
@@ -465,6 +538,7 @@
     const items = list.map(e => {
       const item = el("li");
       const control = /password/i.test(e.message) ? (e.message.endsWith("removed") ? "unlocked" : "lock")
+        : /limit/i.test(e.message) ? "sliders" : /ended|terminated|expired/i.test(e.message) ? "stop"
         : e.message.endsWith("resumed") ? "play" : "pause";
       const glyph = { issued:"ticket", denied:"block", control, service:"pulse" }[e.kind] || "host";
       const detail = el("span");
@@ -551,6 +625,7 @@
       " host registrations   ·   " + fmt(t.refused_hosts) + " refused   ·   " + fmt(t.throttled) + " throttled" +
       (state.passwords_enabled ? "   ·   " + fmt(t.failed_passwords) + " failed password attempts" : "");
     renderPaths(online);
+    renderLimits();
     renderHosting();
     renderRooms();
     renderEvents();
