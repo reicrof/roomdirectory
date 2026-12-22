@@ -4,6 +4,7 @@ mod admin;
 mod config;
 mod limit;
 mod registry;
+mod relay;
 mod wire;
 
 use anyhow::{Context, Result, bail};
@@ -80,6 +81,10 @@ async fn host(
     if let Some(name) = &reg.listed {
         wire::send(&mut tx, &wire::listed(name)).await?;
     }
+    if reg.wants_paths() {
+        wire::send(&mut tx, wire::REQUEST_PATHS).await?;
+        wire::send(&mut tx, wire::REQUEST_PLAYERS).await?;
+    }
     let mut pending: HashMap<u32, oneshot::Sender<wire::Result<()>>> = HashMap::new();
     let mut serial = 0u32;
     let mut expiry = Instant::now() + HEARTBEAT;
@@ -104,7 +109,7 @@ async fn host(
                 cmd = reg.commands.recv() => {
                     let message = match cmd.ok_or(Error::Expired)? {
                         Command::Announce(name) => wire::listed(&name),
-                        Command::Offer(ticket,reply) => {
+                        Command::Offer(offer,reply) => {
                             pending.retain(|_,tx| !tx.is_closed());
                             if reply.is_closed() {continue;}
                             if pending.len() >= CONNECTIONS || offers >= 64 {
@@ -114,7 +119,7 @@ async fn host(
                             offers += 1;
                             serial = serial.checked_add(1).ok_or(Error::Expired)?;
                             pending.insert(serial,reply);
-                            wire::offer(serial,&ticket)
+                            wire::offer(serial,&offer.ticket, offer.assistance)
                         }
                     };
                     tokio::time::timeout_at(expiry,wire::send(&mut tx,&message)).await
@@ -123,10 +128,11 @@ async fn host(
             }
         };
         match wire::from_host(&frame)? {
-            FromHost::Beat => {
-                reg.heartbeat(conn.rtt());
+            FromHost::Beat(paths) => {
+                reg.heartbeat(conn.rtt(), paths)?;
                 expiry = Instant::now() + HEARTBEAT;
             }
+            FromHost::Players(players) => reg.players(players)?,
             FromHost::Issued(id, status) => {
                 if let Some(reply) = pending.remove(&id) {
                     let _ = reply.send(status);
@@ -148,13 +154,25 @@ async fn session(conn: &Connection, dir: Directory) -> wire::Result<()> {
         let (protocol, op) = wire::request(&wire::receive(&mut rx).await?)?;
         Ok::<_, Error>((tx, rx, protocol, op))
     };
-    let (mut tx, rx, protocol, op) = timeout(REQUEST_TIMEOUT, first)
+    let (mut tx, mut rx, protocol, op) = timeout(REQUEST_TIMEOUT, first)
         .await
         .map_err(|_| Error::Expired)??;
-    let name = match op {
-        Request::Register(key) => {
+    let (name, mode) = match op {
+        Request::Register(key, assisted) => {
+            let endpoint = if assisted {
+                let std::net::IpAddr::V4(ip) = conn.remote_address().ip() else {
+                    return Err(Error::Unavailable);
+                };
+                if dir.borrow().relay.is_none() {
+                    return Err(Error::Unavailable);
+                }
+                Some(ip)
+            } else {
+                None
+            };
             let mut reg = Registry::register(&dir, protocol, &key)
                 .inspect_err(|_| dir.borrow_mut().refused_host())?;
+            reg.set_endpoint(endpoint);
             let result = host(conn, &mut reg, tx, rx).await;
             if matches!(conn.close_reason(), Some(quinn::ConnectionError::ApplicationClosed(reason)) if reason.error_code == 100u32.into())
             {
@@ -162,22 +180,39 @@ async fn session(conn: &Connection, dir: Directory) -> wire::Result<()> {
             }
             return result;
         }
-        Request::Find(name) => Some(name),
-        Request::Create => None,
+        Request::Find(name) => (Some(name), 0),
+        Request::Create => (None, 0),
+        Request::Assisted(name, mode) => (name, mode),
     };
     let create = name.is_none();
-    let route = Registry::route(&dir, protocol, name.as_deref()).inspect_err(|&e| {
-        dir.borrow_mut().rejected(name.as_deref(), e);
-    })?;
+    let mut route =
+        Registry::route_for(&dir, protocol, name.as_deref(), mode).inspect_err(|&e| {
+            dir.borrow_mut().rejected(name.as_deref(), e);
+        })?;
     let index = route.index;
     let admit = async {
-        let result = route.admit().await?;
-        wire::send(&mut tx, &result).await
+        route
+            .authenticate(&mut tx, &mut rx, conn.remote_address().ip())
+            .await?;
+        timeout(REQUEST_TIMEOUT, async {
+            let mut allocation = route.allocate(conn.remote_address().ip())?;
+            let mut result = route.admit().await?;
+            if let Some(pair) = &allocation {
+                pair.client.wrap(&mut result);
+            }
+            wire::send(&mut tx, &result).await?;
+            if let Some(pair) = &mut allocation {
+                pair.commit();
+            }
+            Ok(())
+        })
+        .await
+        .unwrap_or(Err(Error::Busy))
     };
     let result = tokio::select! {
         biased;
         _ = conn.closed() => Err(Error::Expired),
-        sent = timeout(REQUEST_TIMEOUT,admit) => sent.unwrap_or(Err(Error::Busy)),
+        sent = admit => sent,
     };
     dir.borrow_mut().admission(Some(index), create, result);
     result?;
@@ -188,7 +223,7 @@ async fn session(conn: &Connection, dir: Directory) -> wire::Result<()> {
 }
 
 async fn serve(endpoint: Endpoint, dir: Directory) -> Result<()> {
-    let mut attempts = limit::Attempts::default();
+    let mut attempts = limit::Attempts::<32>::default();
     let mut jobs = JoinSet::new();
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
@@ -244,16 +279,35 @@ async fn main() -> Result<()> {
     };
     let config = Config::load(Path::new(path))?;
     let server = transport(&config)?;
+    let dir = Registry::new(config.rooms);
+    if let Some(path) = config.password_dir {
+        dir.borrow_mut().enable_passwords(&path)?;
+    }
     if check {
         println!(
             "Configuration OK ({} hosts, IMN0 through IMN9 reserved)",
-            config.rooms.len()
+            dir.borrow().room_count()
         );
         return Ok(());
     }
     let endpoint = Endpoint::server(server, config.listen).context("cannot bind QUIC listener")?;
-    let dir = Registry::new(config.rooms);
     let tasks = LocalSet::new();
+    if let Some(port) = config.relay_port {
+        let addr = std::net::SocketAddr::new(config.listen.ip(), port);
+        let socket = tokio::net::UdpSocket::bind(addr)
+            .await
+            .context("cannot bind UDP rendezvous and relay")?;
+        let relay = relay::Relay::new(port);
+        dir.borrow_mut().relay = Some(relay.clone());
+        eprintln!("UDP rendezvous and relay on {addr}");
+        let directory = dir.clone();
+        tasks.spawn_local(async move {
+            if let Err(error) = relay.serve(socket).await {
+                directory.borrow_mut().relay = None;
+                eprintln!("UDP relay stopped ({error})");
+            }
+        });
+    }
     if let Some(panel) = config.admin {
         let listener = tokio::net::TcpListener::bind(panel.listen)
             .await

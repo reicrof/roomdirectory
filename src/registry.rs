@@ -1,13 +1,16 @@
 //! One slot per operator-approved destination. The registration owns its
 //! listing, while an unfinished CREATE owns only a provisional random code.
 mod monitor;
+pub mod passwords;
 use crate::config::{Key, Room, reserved};
-use crate::wire::{Error, Result, Ticket};
+use crate::relay::Relay;
+use crate::wire::{Assistance, Error, Result, Ticket};
 use std::{
     cell::RefCell,
     collections::VecDeque,
     fs,
     io::Write,
+    net::{IpAddr, Ipv4Addr},
     path::Path,
     rc::Rc,
     time::{Duration, Instant},
@@ -18,14 +21,43 @@ use tokio::sync::{mpsc, oneshot};
 pub type Directory = Rc<RefCell<Registry>>;
 
 pub enum Command {
-    Offer(Ticket, oneshot::Sender<Result<()>>),
+    Offer(Offer, oneshot::Sender<Result<()>>),
     Announce(String),
 }
 
+pub struct Offer {
+    pub ticket: Ticket,
+    pub assistance: Option<Assistance>,
+}
+
+// A rejected ticket or cancelled join releases the provisional relay pair.
+pub struct Allocation {
+    relay: Relay,
+    host: Option<[u8; 16]>,
+    pub client: Assistance,
+}
+
+impl Allocation {
+    pub fn commit(&mut self) {
+        self.host = None;
+    }
+}
+
+impl Drop for Allocation {
+    fn drop(&mut self) {
+        if let Some(token) = self.host {
+            self.relay.cancel(token);
+        }
+    }
+}
+
 struct Online {
+    endpoint: Option<Ipv4Addr>,
     since: Instant,
     heartbeat: Instant,
     rtt_ms: Option<f64>,
+    paths: Option<crate::wire::Paths>,
+    players: Option<Vec<crate::wire::Player>>,
     protocol: u32,
     channel: mpsc::Sender<Command>,
     code: Option<String>,
@@ -35,13 +67,17 @@ struct Online {
 struct Slot {
     paused: bool,
     issued: u64,
+    failed_passwords: u64,
+    password_revision: u64,
     room: Room,
     live: Option<Online>,
 }
 
 pub struct Registry {
+    pub relay: Option<Relay>,
     paused: bool,
     monitor: Option<monitor::Monitor>,
+    passwords: Option<passwords::Store>,
     slots: Vec<Slot>,
     next_host: usize,
     retired: VecDeque<(Instant, String)>,
@@ -55,10 +91,14 @@ pub struct Registration {
 }
 
 pub struct Route {
+    mode: u8,
+    assistance: Option<Assistance>,
     dir: Directory,
     pub index: usize,
     channel: mpsc::Sender<Command>,
     creating: bool,
+    authorized: bool,
+    password_revision: u64,
 }
 
 impl Registry {
@@ -70,15 +110,35 @@ impl Registry {
                 live: None,
                 paused: false,
                 issued: 0,
+                failed_passwords: 0,
+                password_revision: 0,
             })
             .collect();
         Rc::new(RefCell::new(Self {
+            relay: None,
             slots,
             paused: false,
             monitor: None,
+            passwords: None,
             next_host: 0,
             retired: VecDeque::new(),
         }))
+    }
+
+    pub fn room_count(&self) -> usize {
+        self.slots.len()
+    }
+
+    fn reserve(&mut self, index: usize) -> Result<()> {
+        let code = self.allocate()?;
+        let live = self.slots[index]
+            .live
+            .as_mut()
+            .filter(|l| l.code.is_none())
+            .ok_or(Error::Busy)?;
+        live.creating = true;
+        live.code = Some(code);
+        Ok(())
     }
 
     fn available(&self, code: &str) -> bool {
@@ -136,9 +196,12 @@ impl Registry {
         let listed = reg.slots[index].room.alias.clone().or_else(|| code.clone());
         let (channel, commands) = mpsc::channel(crate::CONNECTIONS);
         reg.slots[index].live = Some(Online {
+            endpoint: None,
             since: Instant::now(),
             heartbeat: Instant::now(),
             rtt_ms: None,
+            paths: None,
+            players: None,
             protocol,
             channel,
             code,
@@ -153,12 +216,25 @@ impl Registry {
         })
     }
 
+    #[cfg(test)]
+    pub fn route(dir: &Directory, protocol: u32, name: Option<&str>) -> Result<Route> {
+        Self::route_for(dir, protocol, name, 0)
+    }
+
     // A CREATE may only claim a waiting pre-registered host. No user-supplied
     // destination, name, executable or launch arguments are accepted.
-    pub fn route(dir: &Directory, protocol: u32, name: Option<&str>) -> Result<Route> {
+    pub fn route_for(
+        dir: &Directory,
+        protocol: u32,
+        name: Option<&str>,
+        mode: u8,
+    ) -> Result<Route> {
         let mut reg = dir.borrow_mut();
         if reg.paused {
             return Err(Error::Locked);
+        }
+        if mode != 0 && reg.relay.is_none() {
+            return Err(Error::Unavailable);
         }
         let index = if let Some(name) = name {
             reg.slots
@@ -183,16 +259,18 @@ impl Registry {
                     let s = &reg.slots[i];
                     !s.paused
                         && s.room.lease.is_some()
-                        && s.live
-                            .as_ref()
-                            .is_some_and(|l| l.protocol == protocol && l.code.is_none())
+                        && s.live.as_ref().is_some_and(|l| {
+                            l.protocol == protocol
+                                && l.code.is_none()
+                                && (mode == 0 || l.endpoint.is_some())
+                        })
                 })
                 .ok_or(Error::Busy)?;
             reg.next_host = (index + 1) % count;
-            let code = reg.allocate()?;
-            let live = reg.slots[index].live.as_mut().ok_or(Error::Busy)?;
-            live.creating = true;
-            live.code = Some(code);
+            // A player at a password prompt must not occupy a pool slot.
+            if !reg.protected(index) {
+                reg.reserve(index)?;
+            }
             index
         };
         if reg.slots[index].paused {
@@ -205,10 +283,14 @@ impl Registry {
             .channel
             .clone();
         Ok(Route {
+            mode,
+            assistance: None,
             dir: dir.clone(),
             index,
             channel,
             creating: name.is_none(),
+            password_revision: reg.slots[index].password_revision,
+            authorized: !reg.protected(index),
         })
     }
 }
@@ -233,12 +315,12 @@ fn save_lease(path: &Path, code: &str) -> std::io::Result<()> {
 }
 
 impl Registration {
-    pub fn heartbeat(&self, rtt: Duration) {
+    pub fn set_endpoint(&self, endpoint: Option<Ipv4Addr>) {
         if let Some(live) = &mut self.dir.borrow_mut().slots[self.index].live {
-            live.heartbeat = Instant::now();
-            live.rtt_ms = Some((rtt.as_secs_f64() * 10000.).round() / 10.);
+            live.endpoint = endpoint;
         }
     }
+
     pub fn quit(&self) {
         let mut reg = self.dir.borrow_mut();
         let room = &mut reg.slots[self.index].room;
@@ -273,21 +355,71 @@ impl Drop for Registration {
 }
 
 impl Route {
+    pub fn allocate(&mut self, ip: IpAddr) -> Result<Option<Allocation>> {
+        let mode = self.mode;
+        if mode == 0 {
+            return Ok(None);
+        }
+        if !self.authorized {
+            return Err(Error::Denied);
+        }
+        let reg = self.dir.borrow();
+        self.check_current(&reg)?;
+        let IpAddr::V4(client) = ip else {
+            return Err(Error::Unavailable);
+        };
+        let relay = reg.relay.as_ref().ok_or(Error::Unavailable)?;
+        let host = reg.slots[self.index]
+            .live
+            .as_ref()
+            .filter(|l| l.channel.same_channel(&self.channel))
+            .and_then(|l| l.endpoint)
+            .ok_or(Error::Unavailable)?;
+        let mut probe = [0; 16];
+        getrandom::fill(&mut probe).map_err(|_| Error::Busy)?;
+        let (host_token, client_token) = relay
+            .allocate(self.index, host, client, mode)
+            .ok_or(Error::Busy)?;
+        let client = Assistance {
+            mode,
+            port: relay.port(),
+            token: client_token,
+            probe,
+        };
+        self.assistance = Some(Assistance {
+            token: host_token,
+            ..client
+        });
+        Ok(Some(Allocation {
+            relay: relay.clone(),
+            host: Some(host_token),
+            client,
+        }))
+    }
+
     pub async fn admit(mut self) -> Result<Vec<u8>> {
+        if !self.authorized {
+            return Err(Error::Denied);
+        }
+        self.check_current(&self.dir.borrow())?;
         let mut ticket = [0; 32];
         getrandom::fill(&mut ticket).map_err(|_| Error::Busy)?;
         let (reply, response) = oneshot::channel();
         self.channel
-            .try_send(Command::Offer(ticket, reply))
+            .try_send(Command::Offer(
+                Offer {
+                    ticket,
+                    assistance: self.assistance,
+                },
+                reply,
+            ))
             .map_err(|_| Error::Busy)?;
         response.await.map_err(|_| Error::NotFound)??;
         // A delayed answer for a previous connection must never publish a
         // ticket against a replacement server, even with the same name.
         let mut reg = self.dir.borrow_mut();
         // A pause can race the host's reply. Do not release that ticket.
-        if reg.paused || reg.slots[self.index].paused {
-            return Err(Error::Locked);
-        }
+        self.check_current(&reg)?;
         let slot = &mut reg.slots[self.index];
         let live = slot
             .live
@@ -328,6 +460,7 @@ impl Drop for Route {
     fn drop(&mut self) {
         // Timeout, failed ISSUED or a disconnected creator before admission.
         if self.creating
+            && self.authorized
             && let Some(live) = self.dir.borrow_mut().slots[self.index].live.as_mut()
             && live.channel.same_channel(&self.channel)
         {
@@ -434,7 +567,7 @@ mod tests {
                     panic!()
                 };
                 ack.send(status).unwrap();
-                ticket
+                ticket.ticket
             });
             assert_ne!(previous, Some(ticket));
             previous = Some(ticket);
@@ -538,6 +671,68 @@ mod tests {
         );
         assert!(Registry::route(&dir, 7, None).is_ok());
         assert!(reg.commands.try_recv().is_err());
+    }
+
+    #[test]
+    fn path_reports_distinguish_live_players_from_joins_and_unsupported_paths() {
+        use crate::wire::PathSample;
+        use serde_json::json;
+        let dir = Registry::new(vec![room(1, None), room(2, None)]);
+        let sample = |active, joins| Some(PathSample { active, joins });
+        let rtt = Duration::from_millis(5);
+        let direct = Some([sample(2, 2), None, None]);
+        let other = Some([None, sample(3, 4), sample(1, 1)]);
+        let legacy = Registry::register(&dir, 7, &[1; 64]).unwrap();
+        assert!(!legacy.wants_paths());
+        assert_eq!(legacy.heartbeat(rtt, direct), Err(Error::Malformed));
+        legacy.heartbeat(rtt, None).unwrap();
+        drop(legacy);
+        dir.borrow_mut().enable_monitor().unwrap();
+        let a = Registry::register(&dir, 7, &[1; 64]).unwrap();
+        let b = Registry::register(&dir, 7, &[2; 64]).unwrap();
+        assert!(a.wants_paths());
+        a.heartbeat(rtt, direct).unwrap();
+        b.heartbeat(rtt, None).unwrap();
+        let partial = dir.borrow().snapshot();
+        assert_eq!(partial["paths"]["reporting"], 1);
+        assert!(partial["paths"]["punch"].is_null());
+        assert!(partial["rooms"][1]["paths"].is_null());
+        b.heartbeat(rtt, other).unwrap();
+        b.heartbeat(rtt, other).unwrap();
+        // An existing player switches routes. Only live counts should move.
+        b.heartbeat(rtt, Some([None, sample(2, 4), sample(2, 1)]))
+            .unwrap();
+        let before = dir.borrow().snapshot();
+        assert_eq!(
+            before["paths"],
+            json!({"reporting":2, "direct":{"active":2, "joins":2},
+            "punch":{"active":2,"joins":4}, "relay":{"active":2,"joins":1}})
+        );
+        assert_eq!(
+            before["rooms"][1]["paths"],
+            json!({"direct":null,"punch":2,"relay":2})
+        );
+        // A rollback in the final counter must reject the entire report.
+        for bad in [None, direct, Some([None, sample(3, 5), sample(1, 0)])] {
+            assert_eq!(b.heartbeat(rtt, bad), Err(Error::Malformed));
+        }
+        assert_eq!(dir.borrow().snapshot()["paths"], before["paths"]);
+        drop(b);
+        assert_eq!(
+            dir.borrow().snapshot()["paths"]["relay"],
+            json!({"active":null,"joins":1})
+        );
+        let back = Registry::register(&dir, 7, &[2; 64]).unwrap();
+        back.heartbeat(rtt, Some([None, sample(2, 0), sample(2, 0)]))
+            .unwrap();
+        assert_eq!(dir.borrow().snapshot()["paths"], before["paths"]);
+        back.heartbeat(rtt, Some([None, sample(2, 0), sample(3, 1)]))
+            .unwrap();
+        assert_eq!(
+            dir.borrow().snapshot()["paths"]["relay"],
+            json!({"active":3,"joins":2})
+        );
+        assert_eq!(dir.borrow().snapshot()["totals"]["issued"], 0);
     }
 
     #[test]

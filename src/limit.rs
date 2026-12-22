@@ -7,8 +7,8 @@ use std::{
 // Bound both the cost of handshakes and the state allocated for new sources.
 // Several friends behind a single home NAT may all be connecting at once.
 #[derive(Default)]
-pub struct Attempts(HashMap<IpAddr, (Instant, u32)>);
-impl Attempts {
+pub struct Attempts<const MAX: u32 = 32>(HashMap<IpAddr, (Instant, u32)>);
+impl<const MAX: u32> Attempts<MAX> {
     pub fn allow(&mut self, addr: IpAddr, now: Instant) -> bool {
         let network = match addr.to_canonical() {
             IpAddr::V6(a) => IpAddr::V6((a.to_bits() & (u128::MAX << 64)).into()),
@@ -26,7 +26,7 @@ impl Attempts {
         if now.duration_since(attempt.0) >= WINDOW {
             *attempt = (now, 0);
         }
-        if attempt.1 >= 32 {
+        if attempt.1 >= MAX {
             return false;
         }
         attempt.1 += 1;
@@ -39,7 +39,7 @@ mod tests {
     use super::*;
     #[test]
     fn shares_limits_by_network_and_expires() {
-        let mut attempts = Attempts::default();
+        let mut attempts = Attempts::<32>::default();
         let now = Instant::now();
         for ip in ["127.0.0.1", "2001:db8::1"] {
             for _ in 0..32 {

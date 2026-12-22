@@ -78,7 +78,18 @@ struct Admission {
     paused: bool,
 }
 
-fn parse_admission(json: &[u8]) -> Option<Admission> {
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Password {
+    instance: String,
+    revision: u64,
+    room: usize,
+    // A missing password must never be interpreted as "make public".
+    #[serde(deserialize_with = "Option::deserialize")]
+    password: Option<String>,
+}
+
+fn parse_change<T: serde::de::DeserializeOwned>(json: &[u8]) -> Option<T> {
     // Serde also accepts positional arrays for structs. Require named fields.
     if !json.trim_ascii_start().starts_with(b"{") {
         return None;
@@ -86,7 +97,9 @@ fn parse_admission(json: &[u8]) -> Option<Admission> {
     serde_json::from_slice(json).ok()
 }
 
-async fn read_admission(req: Request<Incoming>) -> Result<Admission, StatusCode> {
+async fn read_change<T: serde::de::DeserializeOwned>(
+    req: Request<Incoming>,
+) -> Result<T, StatusCode> {
     let mime = single(req.headers(), "content-type").and_then(|v| v.split(';').next());
     if !mime.is_some_and(|v| v.trim().eq_ignore_ascii_case("application/json")) {
         return Err(StatusCode::UNSUPPORTED_MEDIA_TYPE);
@@ -105,7 +118,7 @@ async fn read_admission(req: Request<Incoming>) -> Result<Admission, StatusCode>
                 StatusCode::BAD_REQUEST
             }
         })?;
-    parse_admission(&body.to_bytes()).ok_or(StatusCode::BAD_REQUEST)
+    parse_change(&body.to_bytes()).ok_or(StatusCode::BAD_REQUEST)
 }
 
 fn single<'a>(headers: &'a HeaderMap, name: &'static str) -> Option<&'a str> {
@@ -194,8 +207,33 @@ async fn handle(panel: Rc<Panel>, req: Request<Incoming>) -> Result<Reply, Statu
     panel.auth.borrow_mut().check(headers, Instant::now())?;
     match (req.method(), path) {
         (&Method::GET, "/api/status") => (),
+        (&Method::POST, "/api/password") => {
+            use crate::registry::{Registry, passwords::ChangeError};
+            let change: Password = read_change(req).await?;
+            if change
+                .password
+                .as_ref()
+                .is_some_and(|p| bool::from(p.as_bytes().ct_eq(&panel.auth.borrow().key)))
+            {
+                return Err(StatusCode::BAD_REQUEST);
+            }
+            Registry::set_password(
+                &panel.dir,
+                &change.instance,
+                change.revision,
+                change.room,
+                change.password,
+            )
+            .await
+            .map_err(|e| match e {
+                ChangeError::Invalid => StatusCode::BAD_REQUEST,
+                ChangeError::Busy => StatusCode::SERVICE_UNAVAILABLE,
+                ChangeError::Storage => StatusCode::INTERNAL_SERVER_ERROR,
+                ChangeError::Conflict => StatusCode::CONFLICT,
+            })?;
+        }
         (&Method::POST, "/api/admission") => {
-            let change = read_admission(req).await?;
+            let change: Admission = read_change(req).await?;
             if !panel.dir.borrow_mut().set_paused(
                 &change.instance,
                 change.revision,
@@ -328,13 +366,13 @@ mod tests {
     fn global_change_requires_explicit_null_and_named_fields() {
         let parse = |scope: &str| {
             let json = format!(r#"{{"instance":"i","revision":1,"paused":true{scope}}}"#);
-            parse_admission(json.as_bytes())
+            parse_change::<Admission>(json.as_bytes())
         };
         assert_eq!(parse(r#","room":null"#).unwrap().room, None);
         assert_eq!(parse(r#","room":1"#).unwrap().room, Some(1));
         assert!(parse("").is_none());
         assert!(parse(r#","room":null,"room":1"#).is_none());
         assert!(parse(r#","room":null,"unknown":0"#).is_none());
-        assert!(parse_admission(br#"["i",1,null,true]"#).is_none());
+        assert!(parse_change::<Admission>(br#"["i",1,null,true]"#).is_none());
     }
 }

@@ -22,6 +22,8 @@
   <symbol id="pulse" viewBox="0 0 24 24"><path d="M2 12h5l3-9 4 18 3-9h5"/></symbol>
   <symbol id="copy" viewBox="0 0 24 24"><rect x="8" y="8" width="13" height="13" rx="2"/><path d="M15 5V3H3v12h2"/></symbol>
   <symbol id="key" viewBox="0 0 24 24"><circle cx="8" cy="15" r="5"/><path d="m12 12 9-9m-3 3 3 3m-6 0 2 2"/></symbol>
+  <symbol id="lock" viewBox="0 0 24 24"><rect x="4" y="10" width="16" height="11" rx="2"/><path d="M7 10V7a5 5 0 0 1 10 0v3m-5 5v2"/></symbol>
+  <symbol id="unlocked" viewBox="0 0 24 24"><rect x="4" y="10" width="16" height="11" rx="2"/><path d="M7 10V7a5 5 0 0 1 10 0m-5 8v2"/></symbol>
 </svg>
 <header>
   <div class="wrap head">
@@ -70,18 +72,31 @@
         </div>
         <canvas id="chart" height="156" role="img" aria-label="Issued and denied requests over time"></canvas>
       </section>
+      <section class="card paths" aria-labelledby="paths-title">
+        <div class="section-head">
+          <h2 id="paths-title">Client connections</h2>
+          <span id="reporting"></span>
+        </div>
+        <div class="path-counts">
+          <div data-path="direct"><h3>Direct QUIC</h3><p></p></div>
+          <div data-path="punch"><h3>UDP hole punch</h3><p></p></div>
+          <div data-path="relay"><h3>Active relay</h3><p></p></div>
+        </div>
+        <p class="footnote">Successful joins since directory startup exclude resumed sessions.</p>
+      </section>
       <section class="card rooms">
         <div class="section-head">
           <h2>Rooms <span id="count"></span></h2>
           <div class="tools">
             <label class="search"><svg><use href="#look"/></svg><input id="search" type="search" placeholder="Find room or host" aria-label="Find room or host"></label>
-            <select id="filter" aria-label="Filter rooms"><option value="all">All rooms</option><option value="online">Online</option><option value="offline">Offline</option><option value="paused">Paused</option><option value="reserved">IMN codes</option></select>
+            <select id="filter" aria-label="Filter rooms"><option value="all">All rooms</option><option value="online">Online</option><option value="offline">Offline</option><option value="paused">Paused</option><option value="protected" id="protected-filter">Protected</option><option value="reserved">IMN codes</option></select>
           </div>
         </div>
         <div class="table-wrap">
-          <table><thead><tr><th>Room</th><th>Host</th><th>Status</th><th title="Host round trip and last heartbeat">Link</th><th>Tickets</th><th>Admissions</th></tr></thead><tbody id="rows"></tbody></table>
+          <table><thead><tr><th>Room</th><th>Host</th><th>Status</th><th title="Directory to host round trip and last heartbeat">Host RTT</th><th>Tickets</th><th id="password-header">Password</th><th>Admissions</th></tr></thead><tbody id="rows"></tbody></table>
           <p class="empty" hidden id="no-rooms">No rooms match these filters.</p>
         </div>
+        <p id="password-hint" class="footnote" hidden>To enable room passwords, initialize a private <code>room-passwords.json</code> file, set the top-level <code>password_dir</code> to its folder and restart RoomDirectory.</p>
       </section>
     </div>
     <aside class="card stream">
@@ -94,12 +109,34 @@
       <div class="footnote"><span id="feed-count"></span><span>Local time</span></div>
     </aside>
   </div>
-  <footer><span id="counters"></span><span>Tickets measure admissions. Player counts stay with the game server.</span></footer>
+  <footer><span id="counters"></span><span>Hosts report connections separately from tickets issued.</span></footer>
 </main>
-<dialog id="confirm">
+<dialog id="password-dialog" aria-labelledby="password-title">
+  <form id="password-form" method="dialog" autocomplete="off">
+    <h2><svg><use href="#lock"/></svg><span id="password-title"></span></h2>
+    <p id="password-scope"></p>
+    <div class="password-label">
+      <label for="password">New password</label>
+      <button type="button" id="generate-password"><svg><use href="#key"/></svg>Generate</button>
+      <button type="button" id="copy-password" disabled><svg><use href="#copy"/></svg>Copy</button>
+    </div>
+    <div class="password-input">
+      <input id="password" type="password" autocomplete="off" autocapitalize="none" spellcheck="false" aria-describedby="password-help" required autofocus>
+      <button type="button" id="show-password">Show</button>
+    </div>
+    <small id="password-help">Use 8–128 UTF-8 bytes. Copy the password before saving. You can’t view it again.</small>
+    <small id="password-feedback" role="status"></small>
+    <div class="buttons">
+      <button type="button" id="remove-password">Remove password</button>
+      <button type="button" id="cancel-password">Cancel</button>
+      <button class="primary" id="save-password">Save</button>
+    </div>
+  </form>
+</dialog>
+<dialog id="confirm" aria-labelledby="confirm-title">
   <h2 id="confirm-title"></h2>
   <p id="confirm-message"></p>
-  <div><button id="cancel">Cancel</button><button id="apply" class="primary"></button></div>
+  <div class="buttons"><button id="cancel">Cancel</button><button id="apply" class="primary"></button></div>
 </dialog>
 <div hidden role="status" id="toast"></div>
 </body>

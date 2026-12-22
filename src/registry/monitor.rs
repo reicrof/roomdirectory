@@ -1,12 +1,13 @@
 //! Operator-visible state is bounded, process-local and independent of the
-//! protocol. Only configured names, never user-supplied strings or credentials,
+//! match. Only configured names, never user-supplied strings or credentials,
 //! enter the activity feed. Admissions count ticket responses, not players.
-use super::{Error, Registry, Slot};
+use super::{Error, Registration, Registry, Slot};
+use crate::wire::{PATH_NAMES, Paths, Player};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
-    time::{Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 const EVENT_LIMIT: usize = 100;
@@ -22,6 +23,7 @@ struct Totals {
     registrations: u64,
     refused_hosts: u64,
     throttled: u64,
+    failed_passwords: u64,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -45,6 +47,7 @@ pub(super) struct Monitor {
     instance: String,
     revision: u64,
     totals: Totals,
+    joins: [Option<u64>; PATH_NAMES.len()],
     history: Box<[Bucket]>,
     events: VecDeque<Event>,
 }
@@ -56,6 +59,16 @@ fn now() -> u64 {
         .as_secs()
 }
 
+impl Player {
+    fn status(&self) -> Value {
+        json!({
+            "peer": self.peer,
+            "path": PATH_NAMES[self.path],
+            "ping_ms": self.ping_tenths.map(|ping| f64::from(ping) / 10.),
+        })
+    }
+}
+
 impl Slot {
     fn display_name(&self) -> Option<&str> {
         self.room
@@ -64,7 +77,7 @@ impl Slot {
             .or_else(|| self.live.as_ref().filter(|l| !l.creating)?.code.as_deref())
     }
 
-    fn status(&self, index: usize) -> Value {
+    fn status(&self, index: usize, protected: bool) -> Value {
         let live = self.live.as_ref();
         let mode = if self.room.lease.is_some() {
             "pool"
@@ -77,6 +90,9 @@ impl Slot {
             "id":index+1, "name":self.display_name(), "alias":self.room.alias,
             "mode": mode, "host":self.room.host, "port":self.room.port,
             "online":live.is_some(), "paused":self.paused, "issued": self.issued,
+            "paths":live.and_then(|l| l.paths).map(|paths| by_path(|i| json!(paths[i].map(|p| p.active)))),
+            "players":live.and_then(|l| l.players.as_ref()).map(|list| list.iter().map(Player::status).collect::<Vec<_>>()),
+            "protected":protected, "failed_passwords":self.failed_passwords,
             "creating":live.is_some_and(|l| l.creating),
             "heartbeat_ms":live.map(|l| l.heartbeat.elapsed().as_millis()),
             "rtt_ms":live.and_then(|l| l.rtt_ms),
@@ -85,7 +101,95 @@ impl Slot {
     }
 }
 
+fn by_path(mut value: impl FnMut(usize) -> Value) -> Value {
+    Value::Object(
+        PATH_NAMES
+            .iter()
+            .enumerate()
+            .map(|(i, name)| (name.to_string(), value(i)))
+            .collect(),
+    )
+}
+
+impl Registration {
+    pub fn wants_paths(&self) -> bool {
+        self.dir.borrow().monitor.is_some()
+    }
+
+    pub fn heartbeat(&self, rtt: Duration, paths: Option<Paths>) -> Result<(), Error> {
+        let mut reg = self.dir.borrow_mut();
+        let Registry { slots, monitor, .. } = &mut *reg;
+        let live = slots[self.index].live.as_mut().ok_or(Error::Expired)?;
+        if let Some(report) = paths {
+            let m = monitor.as_mut().ok_or(Error::Malformed)?;
+            // Hosts count new admissions from zero on each registration. Repeated
+            // samples and clients already playing when a host relists add no joins.
+            let mut totals = m.joins;
+            for (i, path) in report.iter().enumerate() {
+                let prior = live.paths.and_then(|prev| prev[i]);
+                if live.paths.is_some() && prior.is_some() != path.is_some() {
+                    return Err(Error::Malformed);
+                }
+                if let Some(sample) = path {
+                    let delta = sample
+                        .joins
+                        .checked_sub(prior.map_or(0, |p| p.joins))
+                        .ok_or(Error::Malformed)?;
+                    *totals[i].get_or_insert(0) += u64::from(delta);
+                }
+            }
+            m.joins = totals;
+        } else if live.paths.is_some() {
+            return Err(Error::Malformed);
+        }
+        live.paths = paths;
+        // The optional player frame belongs only to the preceding heartbeat.
+        live.players = None;
+        live.heartbeat = Instant::now();
+        live.rtt_ms = Some((rtt.as_secs_f64() * 10000.).round() / 10.);
+        Ok(())
+    }
+
+    pub fn players(&self, players: Vec<Player>) -> Result<(), Error> {
+        let mut reg = self.dir.borrow_mut();
+        let live = reg.slots[self.index].live.as_mut().ok_or(Error::Expired)?;
+        let paths = live.paths.ok_or(Error::Malformed)?;
+        let mut counts = [0usize; PATH_NAMES.len()];
+        for player in &players {
+            *counts.get_mut(player.path).ok_or(Error::Malformed)? += 1;
+        }
+        if live.players.is_some()
+            || counts != paths.map(|path| path.map_or(0, |p| usize::from(p.active)))
+        {
+            return Err(Error::Malformed);
+        }
+        live.players = Some(players);
+        Ok(())
+    }
+}
+
 impl Monitor {
+    fn paths(&self, slots: &[Slot]) -> Value {
+        let mut active = [None; PATH_NAMES.len()];
+        let mut reporting = 0;
+        for paths in slots.iter().filter_map(|s| s.live.as_ref()?.paths) {
+            reporting += 1;
+            for (i, path) in paths.iter().enumerate() {
+                if let Some(sample) = path {
+                    *active[i].get_or_insert(0u32) += u32::from(sample.active);
+                }
+            }
+        }
+        let mut summary = by_path(|i| {
+            self.joins[i].map_or(
+                Value::Null,
+                |joins| json!({"active":active[i], "joins":joins}),
+            )
+        });
+        summary["reporting"] = json!(reporting);
+        summary
+    }
+
     fn series(&self, current: u64) -> Vec<[u64; 2]> {
         (0..BUCKETS as u64)
             .rev()
@@ -112,6 +216,7 @@ impl Registry {
             instance: format!("{:032x}", u128::from_be_bytes(bytes)),
             revision: 0,
             totals: Totals::default(),
+            joins: [None; PATH_NAMES.len()],
             history: vec![Bucket::default(); BUCKETS].into_boxed_slice(),
             events: VecDeque::with_capacity(EVENT_LIMIT),
         });
@@ -206,7 +311,16 @@ impl Registry {
                 b.denied += 1;
                 m.totals.denied += 1;
                 let reason = match e {
+                    Error::BadPassword => {
+                        m.totals.failed_passwords += 1;
+                        if let Some(i) = index {
+                            self.slots[i].failed_passwords += 1;
+                        }
+                        "Incorrect room password"
+                    }
+                    Error::PromptExpired => "Password prompt expired",
                     Error::NotFound => "Room unavailable",
+                    Error::Unavailable => "Route unavailable",
                     Error::Busy => "Service busy",
                     Error::Full => "Room full",
                     Error::Locked => "Admissions locked",
@@ -229,12 +343,34 @@ impl Registry {
             .slots
             .iter()
             .enumerate()
-            .map(|(i, s)| s.status(i))
+            .map(|(i, s)| s.status(i, self.protected(i)))
             .collect();
-        json!({"instance":m.instance,"revision":m.revision,"paused":self.paused,
+        json!({"passwords_enabled":self.passwords.is_some(), "instance":m.instance,"revision":m.revision,"paused":self.paused,
                "time":now(),"uptime_s":uptime,"rooms":rooms,"totals":m.totals,
-               "events":m.events,"sample_s":SAMPLE_SECONDS,
+               "paths":m.paths(&self.slots),"events":m.events,"sample_s":SAMPLE_SECONDS,
                "series":m.series(uptime/SAMPLE_SECONDS)})
+    }
+
+    pub(super) fn current(&self, instance: &str, revision: u64) -> bool {
+        self.monitor
+            .as_ref()
+            .is_some_and(|m| m.instance == instance && m.revision == revision)
+    }
+
+    pub(super) fn password_changed(&mut self, index: usize, protected: bool) {
+        self.slots[index].password_revision += 1;
+        if let Some(m) = &mut self.monitor {
+            m.revision += 1;
+            self.event(
+                Some(index),
+                "control",
+                if protected {
+                    "Room password updated"
+                } else {
+                    "Room password removed"
+                },
+            );
+        }
     }
 
     pub fn set_paused(
@@ -272,4 +408,57 @@ impl Registry {
         );
         true
     }
+}
+
+#[test]
+fn players_belong_to_one_host_and_one_heartbeat() {
+    use crate::{
+        config::Room,
+        wire::{FromHost, PathSample, from_host},
+    };
+    let room = |key| Room {
+        name: None,
+        alias: None,
+        key: [key; 64],
+        host: "game.example".into(),
+        port: 42000 + u16::from(key),
+        lease: None,
+    };
+    let dir = Registry::new(vec![room(1), room(2)]);
+    dir.borrow_mut().enable_monitor().unwrap();
+    let a = Registry::register(&dir, 7, &[1; 64]).unwrap();
+    let b = Registry::register(&dir, 7, &[2; 64]).unwrap();
+    let sample = |active| Some(PathSample { active, joins: 1 });
+    let report = Some([sample(1), None, sample(1)]);
+    let FromHost::Players(players) =
+        from_host(&[24, 0, 0, 0, 5, 0, 0, 23, 0, 0, 0, 9, 2, 255, 255]).unwrap()
+    else {
+        panic!()
+    };
+    let snapshot = || dir.borrow().snapshot()["rooms"].clone();
+    assert_eq!(a.players(vec![]), Err(Error::Malformed));
+    a.heartbeat(Duration::ZERO, report).unwrap();
+    assert_eq!(a.players(vec![players[0]]), Err(Error::Malformed));
+    let mut mismatched = players.clone();
+    mismatched[1].path = 1;
+    assert_eq!(a.players(mismatched), Err(Error::Malformed));
+    assert!(snapshot()[0]["players"].is_null());
+    a.players(players.clone()).unwrap();
+    assert_eq!(a.players(players.clone()), Err(Error::Malformed));
+    b.heartbeat(Duration::ZERO, report).unwrap();
+    b.players(players).unwrap();
+    let expected = json!([
+        {"peer":5, "path":"direct", "ping_ms":2.3},
+        {"peer":9, "path":"relay", "ping_ms":null}
+    ]);
+    assert_eq!(snapshot()[0]["players"], expected);
+    a.heartbeat(Duration::ZERO, report).unwrap();
+    assert!(snapshot()[0]["players"].is_null());
+    assert_eq!(snapshot()[1]["players"], expected);
+    a.heartbeat(Duration::ZERO, Some([sample(0), None, sample(0)]))
+        .unwrap();
+    a.players(vec![]).unwrap();
+    assert_eq!(snapshot()[0]["players"], json!([]));
+    drop(b);
+    assert!(snapshot()[1]["players"].is_null());
 }

@@ -16,7 +16,7 @@ import time
 from fieldwork import HOST, expect, stop
 
 
-def check(directory, arena, root, stack):
+def check(directory, arena, root, stack, passwords=False, paths=False):
     cert, key = root / "cert.pem", root / "key.pem"
     subprocess.run([
         "openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
@@ -35,11 +35,18 @@ def check(directory, arena, root, stack):
     keys = {name: secrets.token_hex(32) for name in ("admin", "fixed", "pool")}
     for name, secret in keys.items():
         (root / f"{name}.secret").write_text(secret + "\n")
+    if passwords:
+        from passwords import exercise, forward
+        # Forward only the game connection. The directory never carries gameplay.
+        proxy, public_port = reserve()
+        blocked = forward(stack, proxy, fixed[1])
+        (root / "room-passwords.json").write_text("{}")
     config = root / "directory.toml"
     config.write_text(f"""
 listen = '{HOST}:{port}'
 certificate = 'cert.pem'
 private_key = 'key.pem'
+{"password_dir = '.'" if passwords else ""}
 [admin]
 listen = '{HOST}:{admin_port}'
 token_file = 'admin.secret'
@@ -47,7 +54,7 @@ token_file = 'admin.secret'
 name = 'imn0'
 alias = 'PINE'
 host = '{HOST}'
-port = {fixed[1]}
+port = {public_port if passwords else fixed[1]}
 key_file = 'fixed.secret'
 [[rooms]]
 on_demand = true
@@ -64,10 +71,10 @@ key_file = 'pool.secret'
 
     discovery = ["--ca", cert, "--directory", HOST, "--directory-port", str(port)]
 
-    def host(slot, name, seconds=60):
+    def host(slot, name, seconds=60, binary=arena):
         sock, game_port = slot
         sock.close()
-        server = start(arena, "--server", "--bind", HOST, "--port", str(game_port), "--cert", cert,
+        server = start(binary, "--server", "--bind", HOST, "--port", str(game_port), "--cert", cert,
                        "--key", key, *discovery, "--seconds", str(seconds), secret=keys[name])
         expect(server, f"LISTEN {game_port}")
         return server
@@ -119,6 +126,25 @@ key_file = 'pool.secret'
                 raise TimeoutError(f"Expected online flags {expected}, got {online}")
             time.sleep(0.5)  # Leave room within the admin API request limit.
 
+    def expect_paths(named, pool, joins, *, issued=None):
+        """Wait for independent host reports. None means the count is unavailable."""
+        counts = [n for n in (named, pool) if n is not None]
+        direct = None if joins is None else dict(active=sum(counts) if counts else None, joins=joins)
+        total = dict(reporting=len(counts), direct=direct, punch=None, relay=None)
+        rooms = [None if n is None else dict(direct=n, punch=None, relay=None) for n in (named, pool)]
+        # An abruptly stopped host may take a full eight-second heartbeat timeout to disappear.
+        deadline = time.monotonic() + 12
+        while True:
+            state = request()
+            actual = [room["paths"] for room in state["rooms"]]
+            tickets = state["totals"]["issued"]
+            if state["paths"] == total and actual == rooms and (issued is None or tickets == issued):
+                return state
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"Expected {total}, {rooms}, issued={issued}, "
+                                   f"got {state['paths']}, {actual}, issued={tickets}")
+            time.sleep(0.2)
+
     def control(state, room, paused):
         return dict(instance=state["instance"], revision=state["revision"], room=room, paused=paused)
 
@@ -132,6 +158,16 @@ key_file = 'pool.secret'
     request(token=None, status=401)
     request(token=keys["fixed"], status=401)
     initial = registered(False, False)
+    assert initial["passwords_enabled"] is passwords
+    if paths:
+        expect_paths(None, None, joins=None)
+    if passwords:
+        for old in keys.values():
+            request("/api/password", body=dict(instance=initial["instance"], revision=initial["revision"],
+                                                room=1, password=old), status=400)
+        return exercise(root, stack, arena, discovery, service, lambda: start(directory, config),
+                        lambda: (host(fixed, "fixed"), host(pool, "pool")),
+                        request, registered, blocked, expect_paths if paths else None)
     first = initial["rooms"][0]
     assert (first["id"], first["name"], first["alias"]) == (1, "IMN0", "PINE")
     pause = control(initial, None, True)
@@ -145,21 +181,28 @@ key_file = 'pool.secret'
     print("PASS  Admin authentication, response headers, origin and control validation")
 
     # Observe a clean QUIT, then start a fresh host without a test-duration race.
-    first_host = host(fixed, "fixed", seconds=1)
+    legacy = paths and os.getenv("FW_LEGACY_ARENA")
+    first_host = host(fixed, "fixed", seconds=1, binary=legacy or arena)
     expect(first_host, "ROOM PINE")
-    registered(True, False)
+    online = registered(True, False)
+    if legacy:
+        assert online["paths"] == initial["paths"] and online["rooms"][0]["paths"] is None
     if first_host.wait(timeout=8):
         raise AssertionError("Named host failed")
     registered(False, False)
+    if paths:
+        expect_paths(None, None, joins=None if legacy else 0)
     server = host(fixed, "fixed")
     expect(server, "ROOM PINE")
     waiting = host(pool, "pool")
     registered(True, True)
+    if paths:
+        expect_paths(0, 0, joins=0)
     join = [arena, "--bot", *discovery, "--code", "PINE"]
-    playing = start(*join, "--seconds", "2")
+    playing = start(*join, "--seconds", "4" if paths else "2")
     expect(playing, "PLAYER 1 joined")
     expect(server, "JOIN 1")
-    before = request()
+    before = expect_paths(1, 0, joins=1) if paths else request()
     assert before["rooms"][0]["issued"] == 1
     paused = request(admission, body=control(before, None, True))
     assert paused["paused"] and paused["revision"] > before["revision"]
@@ -173,10 +216,12 @@ key_file = 'pool.secret'
     reopened = request(admission, body=control(scoped, None, False))
     assert not reopened["paused"] and reopened["rooms"][0]["paused"]
     locked("--code", "PINE")
-    creator = start(arena, "--bot", *discovery, "--create", "--seconds", "1")
+    creator = start(arena, "--bot", *discovery, "--create", "--seconds", "3" if paths else "1")
     code = expect(creator, r"ROOM ([A-Z]{4})")[1]
     expect(waiting, f"ROOM {code}")
     expect(creator, "PLAYER 1 joined")
+    if paths:
+        expect_paths(1, 1, joins=2)
     finish(playing)
     finish(creator)
     resumed = request(admission, body=control(request(), 1, False))
@@ -197,13 +242,21 @@ key_file = 'pool.secret'
     assert (events["online"], events["offline"], events["control"]) == (3, 1, 4)
     assert (events["issued"], events["denied"]) == (3, 3)
     print("PASS  Registration, offline status, recent activity and admission counts")
+    if paths:
+        expect_paths(0, 0, joins=3)
+        stop(server)
+        stop(waiting)
+        expect_paths(None, None, joins=3)
+        print("PASS  Direct players across rooms, unavailable paths and join totals after disconnect")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
     parser.add_argument("arena", type=Path)
+    parser.add_argument("--passwords", action="store_true", help="Exercise password management and live reconnection")
+    parser.add_argument("--paths", action="store_true", help="Verify active players and joins with reporting hosts")
     args = parser.parse_args()
     os.umask(0o077)
     with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
-        check(args.directory.resolve(), args.arena.resolve(), Path(tmp).resolve(), stack)
+        check(args.directory.resolve(), args.arena.resolve(), Path(tmp).resolve(), stack, args.passwords, args.paths)

@@ -6,6 +6,8 @@ publish = false
 
 [dependencies]
 anyhow = "1"
+argon2 = { version = "0.5", features = ["zeroize"] }
+zeroize = "1"
 getrandom = "0.3"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["server", "http1"] }

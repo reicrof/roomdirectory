@@ -16,10 +16,12 @@ pub type Key = [u8; KEY_LEN];
 #[serde(deny_unknown_fields)]
 struct File {
     listen: SocketAddr,
+    relay_port: Option<u16>,
     certificate: PathBuf,
     private_key: PathBuf,
     rooms: Vec<Entry>,
     admin: Option<AdminEntry>,
+    password_dir: Option<PathBuf>,
 }
 
 #[derive(Deserialize)]
@@ -49,6 +51,8 @@ pub struct Admin {
 
 pub struct Config {
     pub admin: Option<Admin>,
+    pub relay_port: Option<u16>,
+    pub password_dir: Option<PathBuf>,
     pub listen: SocketAddr,
     pub certificate: PathBuf,
     pub private_key: PathBuf,
@@ -96,7 +100,7 @@ fn valid_host(host: &str) -> bool {
         })
 }
 
-fn private_file(path: &Path, kind: &str) -> Result<()> {
+pub fn private_file(path: &Path, kind: &str) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let info = fs::metadata(path).with_context(|| format!("reading {kind}"))?;
     ensure!(info.is_file(), "{kind} must be a regular file");
@@ -140,6 +144,12 @@ impl Config {
             file.listen.port() != 0,
             "listen must include a nonzero UDP port"
         );
+        if let Some(port) = file.relay_port {
+            ensure!(
+                file.listen.is_ipv4() && port >= 1024 && port != file.listen.port(),
+                "relay_port requires an IPv4 listener and a distinct UDP port of at least 1024"
+            );
+        }
         ensure!(
             (1..=MAX_ROOMS).contains(&file.rooms.len()),
             "configure 1 to {MAX_ROOMS} rooms"
@@ -248,7 +258,9 @@ impl Config {
         private_file(&private_key, "TLS private key")?;
         Ok(Self {
             listen: file.listen,
+            relay_port: file.relay_port,
             admin,
+            password_dir: file.password_dir.map(|p| base.join(p)),
             certificate: base.join(file.certificate),
             private_key,
             rooms,

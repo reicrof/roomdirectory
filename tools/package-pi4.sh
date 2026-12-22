@@ -13,6 +13,6 @@ mkdir -p dist
 tar -czf "dist/$name.tar.gz" --owner=0 --group=0 --numeric-owner --mode=go-w \
     --transform="s,^,$name/," \
     -C "$release" room-directory \
-    -C "$PWD/deploy" room-directory.service directory.example.toml README.md
+    -C "$PWD/deploy" room-directory.service directory.example.toml install-pi.sh README.md
 cd dist
 sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"

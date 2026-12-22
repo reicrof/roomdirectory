@@ -6,6 +6,12 @@ a four-letter or four-digit alias such as `ABCD` or `0123`. Apply
 `CHARLES`, `imn0` or other names outside the stock format. Apply it to a
 dedicated server to display those names as well.
 
+**Password-capable Fieldwork builds already support names.** Skip this
+legacy patch on those builds. The patch alone only supports open rooms.
+For protected rooms, build `make arena` in the updated Fieldwork checkout.
+Use the separate Rust directory for password administration. Current clients
+prompt only when required and use their existing session credential to resume.
+
 ## Build in a separate checkout
 
 These commands assume sibling `RoomDirectory` and `Fieldwork` repositories,

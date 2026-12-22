@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+# Run unprivileged with a native release binary or a Pi build and QEMU_AARCH64.
+set -euo pipefail
+[[ $EUID -ne 0 ]] || { echo 'Run this test as a regular user.' >&2; exit 1; }
+cd "$(dirname "$0")/.."
+root=$(mktemp -d)
+export root
+trap 'rm -rf -- "$root"' EXIT
+mkdir -p "$root"/{run/systemd/system,etc/systemd/system,package}
+cp "${1:-target/release/room-directory}" "$root/package/room-directory"
+cp deploy/room-directory.service "$root/package/"
+# Substitute OS integration only in this test copy. Use real key generation,
+# file installation, configuration parsing, TLS and password-store validation.
+# shellcheck disable=SC2016  # Match the literal shell variable in the test copy.
+sed -e 's/(( EUID == 0 ))/(( EUID != 0 ))/' \
+    -e "s| /run/| $root/run/|g; s|>/run/|>$root/run/|g" \
+    -e "s|/etc/|$root/etc/|g; s|/usr/local/|$root/usr/local/|g; s|/var/lib/|$root/var/lib/|g" \
+    -e 's/-o "\$service" -g "\$service" //' \
+    deploy/install-pi.sh > "$root/package/install-pi.sh"
+cd "$root"
+dpkg() { echo arm64; }
+id() { if [[ $1 == -gn ]]; then echo room-directory; else echo 500; fi; }
+getent() {
+    if [[ $1 == passwd ]]; then echo 'room-directory:x:500:500::/nonexistent:/usr/sbin/nologin'
+    else echo "192.0.2.1 STREAM $2"; fi
+}
+apt-get() { exit 1; }
+useradd() { exit 1; }
+chown() { :; }
+chgrp() { :; }
+systemctl() { echo "$*" >> "$root/operations"; }
+runuser() {
+    [[ $1 == -u && $2 == room-directory && $3 == -- ]]
+    shift 3
+    if [[ -n ${QEMU_AARCH64:-} ]]; then "$QEMU_AARCH64" -cpu cortex-a72 "$@"
+    else "$@"; fi
+}
+curl() { if [[ ${!#} == */api/status ]]; then echo 401; else echo 200; fi; }
+export -f dpkg id getent apt-get useradd chown chgrp systemctl runuser curl
+setup() { bash package/install-pi.sh "$@" > log 2>&1; }
+reject() {
+    if setup "$@"; then echo "Unexpected success for $*" >&2; exit 1; fi
+}
+for invalid in '' 192.168.1.1 pi.local 'test..org' 'http://my.host' 'abc.com:42001' 'abc.com;echo'; do
+    reject "$invalid"
+done
+[[ ! -e operations && ! -e etc/room-directory ]]
+host=games.example.org
+setup "$host" || { cat log >&2; exit 1; }
+conf=etc/room-directory
+state=var/lib/room-directory
+store=$state/passwords/room-passwords.json
+grep -q 'enable room-directory.service' operations
+grep -q 'restart room-directory.service' operations
+grep -q '127.0.0.1:42080' "$conf/directory.toml"
+grep -q '0.0.0.0:42001' "$conf/directory.toml"
+[[ $(grep -c "host = \"$host\"" "$conf/directory.toml") == 4 ]]
+[[ $(grep -c 'on_demand = true' "$conf/directory.toml") == 3 ]]
+[[ $(stat -c %a "$state/passwords") == 700 && $(stat -c %a "$store") == 600 ]]
+[[ $(stat -c %a "$conf/directory.key") == 600 && $(cat "$conf"/*.secret | sort -u | wc -l) == 5 ]]
+for key in "$conf"/*.secret; do
+    [[ $(stat -c %a "$key") == 600 ]]
+    grep -Fq -f "$key" log && exit 1
+done
+cmp "$conf/directory.pem" usr/local/share/room-directory/directory.pem
+echo '# keep operator settings' >> "$conf/directory.toml"
+echo -n BIRD > "$state/pool1.lease"
+echo ' { } ' > "$store"
+sha256sum "$conf"/* "$store" "$state/pool1.lease" > retained
+setup GAMES.EXAMPLE.ORG
+sha256sum --quiet --check retained
+[[ $(grep -c '^restart ' operations) == 1 ]]
+reject other.example.org
+mv "$store" backup
+reject "$host"
+[[ ! -e $store ]]
+mv backup "$store"
+cp package/room-directory old-binary
+printf '#!/bin/sh\nexit 1\n' > package/room-directory
+reject "$host"
+cmp old-binary usr/local/bin/room-directory
+sha256sum --quiet --check retained
+echo 'PASS  Pi preflight, TLS, four slots, private credentials, stable rerun, failed upgrade and missing store'

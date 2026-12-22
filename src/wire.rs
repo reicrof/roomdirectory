@@ -14,12 +14,16 @@ pub enum Error {
     Denied = 106,
     NotFound = 107,
     Busy = 108,
+    BadPassword = 110,
+    PromptExpired = 111,
+    Unavailable = 112,
 }
 
 pub enum Request {
-    Register(Key),
+    Register(Key, bool),
     Find(String),
     Create,
+    Assisted(Option<String>, u8),
 }
 
 pub fn request(data: &[u8]) -> Result<(u32, Request)> {
@@ -31,22 +35,102 @@ pub fn request(data: &[u8]) -> Result<(u32, Request)> {
         return Err(Error::Malformed);
     }
     let op = match *kind {
-        8 => Request::Register(tail.try_into().map_err(|_| Error::Denied)?),
+        8 | 25 => Request::Register(tail.try_into().map_err(|_| Error::Denied)?, *kind == 25),
         10 => Request::Find(canonical(tail).ok_or(Error::NotFound)?),
         18 if tail.is_empty() => Request::Create,
+        26 | 27 => {
+            let [mode @ 1..=3, name @ ..] = tail else {
+                return Err(Error::Malformed);
+            };
+            let code = match *kind {
+                26 => Some(canonical(name).ok_or(Error::NotFound)?),
+                27 if name.is_empty() => None,
+                _ => return Err(Error::Malformed),
+            };
+            Request::Assisted(code, *mode)
+        }
         _ => return Err(Error::Malformed),
     };
     Ok((protocol, op))
 }
 
+// Only a directory with monitoring enabled requests extended heartbeats.
+// A missing path means unsupported, distinct from a supported path with zero clients.
+pub const REQUEST_PATHS: &[u8] = &[22];
+pub const REQUEST_PLAYERS: &[u8] = &[23];
+const MAX_PLAYERS: u8 = 16; // Fieldwork seats per game server.
+pub const PATH_NAMES: [&str; 3] = ["direct", "punch", "relay"];
+pub type Paths = [Option<PathSample>; PATH_NAMES.len()];
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PathSample {
+    pub active: u8,
+    pub joins: u32,
+}
+
+fn paths(mask: u8, mut data: &[u8]) -> Result<Paths> {
+    if mask == 0 || mask >> PATH_NAMES.len() != 0 {
+        return Err(Error::Malformed);
+    }
+    let mut report = [None; PATH_NAMES.len()];
+    let mut remaining = MAX_PLAYERS;
+    for (i, path) in report.iter_mut().enumerate() {
+        if mask & (1 << i) != 0 {
+            let (sample, rest) = data.split_first_chunk::<5>().ok_or(Error::Malformed)?;
+            let [active, a, b, c, d] = *sample;
+            remaining = remaining.checked_sub(active).ok_or(Error::Malformed)?;
+            *path = Some(PathSample {
+                active,
+                joins: u32::from_be_bytes([a, b, c, d]),
+            });
+            data = rest;
+        }
+    }
+    if !data.is_empty() {
+        return Err(Error::Malformed);
+    }
+    Ok(report)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Player {
+    pub peer: u32,
+    pub path: usize,
+    pub ping_tenths: Option<u16>,
+}
+
+fn players(data: &[u8]) -> Result<Vec<Player>> {
+    let (records, tail) = data.as_chunks::<7>();
+    if !tail.is_empty() || records.len() > usize::from(MAX_PLAYERS) {
+        return Err(Error::Malformed);
+    }
+    let mut report = Vec::with_capacity(records.len());
+    for &[a, b, c, d, path, hi, lo] in records {
+        let peer = u32::from_be_bytes([a, b, c, d]);
+        let path = usize::from(path);
+        let ping = u16::from_be_bytes([hi, lo]);
+        if peer == 0 || path >= PATH_NAMES.len() || report.iter().any(|p: &Player| p.peer == peer) {
+            return Err(Error::Malformed);
+        }
+        report.push(Player {
+            peer,
+            path,
+            ping_tenths: (ping != u16::MAX).then_some(ping),
+        });
+    }
+    Ok(report)
+}
+
 pub enum FromHost {
-    Beat,
+    Beat(Option<Paths>),
+    Players(Vec<Player>),
     Issued(u32, Result<()>),
 }
 
 pub fn from_host(data: &[u8]) -> Result<FromHost> {
     match data {
-        [14] => Ok(FromHost::Beat),
+        [14] => Ok(FromHost::Beat(None)),
+        [14, mask, data @ ..] => Ok(FromHost::Beat(Some(paths(*mask, data)?))),
+        [24, data @ ..] => Ok(FromHost::Players(players(data)?)),
         [12, a, b, c, d, status] => {
             let reply = match *status {
                 0 => Ok(()),
@@ -67,8 +151,40 @@ pub fn listed(name: &str) -> Vec<u8> {
     [&[9][..], name.as_bytes()].concat()
 }
 
-pub fn offer(id: u32, ticket: &Ticket) -> Vec<u8> {
-    [&[11][..], &id.to_be_bytes(), ticket].concat()
+// Each side learns only its own relay capability. A separate random value
+// identifies the short-lived peer probes, never the game admission ticket.
+#[derive(Clone, Copy)]
+pub struct Assistance {
+    pub mode: u8,
+    pub port: u16,
+    pub token: [u8; 16],
+    pub probe: [u8; 16],
+}
+
+impl Assistance {
+    pub fn wrap(self, message: &mut Vec<u8>) {
+        let kind = match message[0] {
+            11 => 28, // OFFER
+            13 => 29, // RESULT
+            19 => 30, // CREATED
+            _ => unreachable!(),
+        };
+        let mut frame = Vec::with_capacity(35 + message.len());
+        frame.extend([kind, self.mode]);
+        frame.extend(self.port.to_be_bytes());
+        frame.extend(self.token);
+        frame.extend(self.probe);
+        frame.extend_from_slice(&message[1..]);
+        *message = frame;
+    }
+}
+
+pub fn offer(id: u32, ticket: &Ticket, assistance: Option<Assistance>) -> Vec<u8> {
+    let mut result = [&[11][..], &id.to_be_bytes(), ticket].concat();
+    if let Some(route) = assistance {
+        route.wrap(&mut result);
+    }
+    result
 }
 
 pub fn destination(created: Option<&str>, port: u16, ticket: &Ticket, host: &str) -> Vec<u8> {
@@ -82,7 +198,11 @@ pub fn destination(created: Option<&str>, port: u16, ticket: &Ticket, host: &str
     out
 }
 
-// No valid incoming directory frame exceeds the registration frame.
+pub const CHALLENGE: &[u8] = &[20];
+pub const MAX_PASSWORD: usize = 128;
+
+// The largest player report (1 + 16 * 7) fits in the password response
+// limit. Each message parser still enforces its own exact field limits.
 pub async fn receive(stream: &mut RecvStream) -> Result<Vec<u8>> {
     let mut header = [0; 2];
     stream
@@ -90,7 +210,7 @@ pub async fn receive(stream: &mut RecvStream) -> Result<Vec<u8>> {
         .await
         .map_err(|_| Error::Malformed)?;
     let size = u16::from_be_bytes(header) as usize;
-    if !(1..=69).contains(&size) {
+    if !(1..=1 + MAX_PASSWORD).contains(&size) {
         return Err(Error::Malformed);
     }
     let mut frame = vec![0; size];
@@ -112,6 +232,58 @@ pub async fn send(stream: &mut SendStream, data: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn heartbeat_path_mask_and_field_order() {
+        assert!(matches!(from_host(&[14]), Ok(FromHost::Beat(None))));
+        let FromHost::Beat(Some([None, Some(punch), Some(relay)])) =
+            from_host(&[14, 6, 13, 0, 0, 1, 2, 3, 0, 0, 0, 5]).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!((punch.active, punch.joins), (13, 258));
+        assert_eq!((relay.active, relay.joins), (3, 5));
+        for invalid in [
+            &[14, 0][..],
+            &[14, 8, 0, 0, 0, 0, 0],
+            &[14, 3, 0, 0, 0, 0, 0],
+            &[14, 1, 0, 0, 0, 0, 0, 0],
+            &[14, 5, 16, 0, 0, 0, 0, 1, 0, 0, 0, 0],
+        ] {
+            assert!(matches!(from_host(invalid), Err(Error::Malformed)));
+        }
+    }
+
+    #[test]
+    fn player_frames_are_bounded_and_unambiguous() {
+        assert!(matches!(from_host(&[24]), Ok(FromHost::Players(p)) if p.is_empty()));
+        let mut frame = vec![24];
+        for peer in 1..=16 {
+            frame.extend([1, 2, 3, peer, peer % 3, 1, 2]);
+        }
+        let FromHost::Players(list) = from_host(&frame).unwrap() else {
+            panic!()
+        };
+        assert_eq!(list.len(), 16);
+        assert_eq!(
+            list[0],
+            Player {
+                peer: 0x01020301,
+                path: 1,
+                ping_tenths: Some(258)
+            }
+        );
+        frame.extend([1, 2, 3, 17, 0, 0, 0]);
+        for invalid in [
+            frame.as_slice(),
+            &[24, 1, 2, 3, 4, 0, 1],
+            &[24, 0, 0, 0, 0, 0, 0, 0],
+            &[24, 0, 0, 0, 1, 3, 0, 0],
+            &[24, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, 1, 0, 1],
+        ] {
+            assert!(matches!(from_host(invalid), Err(Error::Malformed)));
+        }
+    }
+
     #[test]
     fn exact_framing_and_canonical_names() {
         let (id, Request::Find(name)) = request(b"\x0a\x01\x02\x03\x04iMn9").unwrap() else {

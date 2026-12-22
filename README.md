@@ -2,13 +2,30 @@
 
 A small, standalone Rust directory for the Fieldwork v2 room protocol. The Pi
 stays online while the game servers can come and go. Friends use a room name
-or code to obtain an address and a single-use ticket, then play directly on
-the dedicated server. The directory never runs the game or carries its traffic.
+or code to obtain an address and a single-use ticket. The dedicated server
+runs the game. With [assisted routing](#optional-udp-hole-punching-and-relay)
+enabled, the Pi can help open a direct path or forward encrypted game packets.
 
 **IMN0 through IMN9 are permanently reserved for the operator.** Names ignore
 case. Each assignment needs an explicit server and a separate registration
 key. An unused or disconnected name returns "Room code not found". A host
 cannot request another name or advertise an arbitrary destination.
+
+## Quick install on a Pi
+
+With 64-bit Raspberry Pi OS Lite, SSH and a router-managed DNS hostname,
+deploy the [Pi package](#build-and-test) from Linux. Substitute your Pi
+login and your registered public hostname.
+
+```sh
+./tools/setup-pi.sh charles@directory.local fieldwork.mynetgear.com
+```
+
+See the [NETGEAR settings](deploy/README.md#one-time-router-setup),
+[admin tunnel](deploy/README.md#access-the-dashboard-from-linux) and
+[Linux game server instructions](deploy/README.md#connect-a-linux-game-host).
+This setup uses UDP 42001 on the Pi, IMN0 on Linux UDP 42002, and three
+optional waiting slots on Linux UDP 42003–42005.
 
 ## Try a named room
 
@@ -33,14 +50,14 @@ key_file = "imn0.secret"
 
 Set the listener to an address on the Pi. Set the room's host to a DNS name
 or IP address that **players** can reach. When the host's IP changes, updating
-its DNS record keeps the same room name. A dynamic DNS client, router setup,
-relay and NAT traversal are outside this program. For private testing, all
-machines can also use a shared VPN with reachable addresses.
+its DNS record keeps the same room name. The router handles dynamic DNS.
+The default setup requires a reachable game port. For private testing,
+all machines can also use a shared VPN with reachable addresses.
 
 Run the game on the machine that owns the room. Use a game certificate valid
 for game.example.com. Transfer only this host's registration secret to a
 private file on that machine. Use the server and client built from the
-Fieldwork room-hosting branch, tested at `294e9c7`.
+Fieldwork room-hosting branch.
 
 ```sh
 FW_ROOM_KEY="$(cat imn0.secret)" ./arena --server --bind 0.0.0.0 --port 42000 \
@@ -48,23 +65,63 @@ FW_ROOM_KEY="$(cat imn0.secret)" ./arena --server --bind 0.0.0.0 --port 42000 \
   --cert game.pem --key game.key --ca roots.pem
 ```
 
-An unchanged client joins by alias. Players need a CA bundle that trusts
+Older clients can join open rooms by alias. Players need a CA bundle that trusts
 both servers. They never need a registration key or a TLS private key.
 
 ```sh
 ./arena --directory rooms.example.com --directory-port 42001 --ca roots.pem --code PINE
 ```
 
-The [optional client patch](integrations/README.md) lets friends type
-`--code imn0` or enter a 3–24 character name in the menu. Stock clients
-only accept four letters or four digits. Both forms of the same room
-go to the same host. An alias is optional. When set, the host reports
-the alias so an unchanged host can display it too.
+Current Crosswind clients can type `--code imn0` or enter a 3–24 character
+room name in the menu. Older clients accept four letters or four digits.
+Both forms of the same room go to the same host. The optional alias is also
+the name shown to the host. The [legacy patch](integrations/README.md)
+only adds names to older clients.
 
-**A reserved name controls hosting.** Anyone who knows or guesses it can
-ask for a ticket. Use the game's admission rules or a private network to
-restrict who plays. Changing the config or credentials requires restarting
-the directory. Existing admitted players stay connected to the game.
+**A reserved name controls hosting.** By default anyone with the name can
+ask for a ticket. Enable [room passwords](#optional-room-passwords) to
+restrict new admissions. Existing players stay connected to the game.
+
+## Optional UDP hole punching and relay
+
+Add `relay_port = 42006` at the top of the TOML before any tables. The
+directory binds UDP on the IPv4 address used for discovery. Expose this
+additional UDP port at the **same external port**. Use the [Pi instructions](deploy/README.md#optional-udp-hole-punching-and-relay)
+for an existing installation. Rebuild the game host and player and add
+`--route auto` to **both** commands above. The same option works with
+`--create` and a waiting server. Clients that omit the option still dial
+the advertised address directly. Assisted joins require an opted-in host.
+
+1. **Direct QUIC**. The client probes the advertised game port for 350 ms.
+2. **UDP hole punch**. Both game sockets prove their observed address to the
+   directory. When the directory sees two public IPv4 endpoints, it shares
+   those endpoints with the pair. Both send probes to open the path. The
+   client waits up to one second. See [RFC 5128 §3.3](https://www.rfc-editor.org/rfc/rfc5128.html#section-3.3).
+3. **Active relay**. If punching is unavailable or times out, the Pi forwards
+   the game's encrypted QUIC packets between the two proven sockets. Only
+   this route uses the Pi's bandwidth for the duration of the game.
+
+An initial QUIC timeout after a successful probe can also advance to the
+next route. The player verifies the game certificate against the configured
+room hostname on every route. Use `--route punch` on a player to skip the
+advertised endpoint or `--route relay` to require the relay. This is specific
+to Fieldwork. Both sides must reach the directory over UDP and use the same
+source IPv4 address for discovery and for their game socket's relay binding.
+
+If the Pi and host share a LAN, the Pi generally sees a private host IP.
+It skips punching in that case and can relay to the host's proven LAN
+socket. Keep the direct game port forward if you want players to bypass
+the Pi. Existing direct and punched connections survive directory outages.
+A relayed connection can resume after a brief interruption on the same
+mapping. Losing the mapping or restarting the relay requires joining again.
+
+The directory accepts 32 pending or active pairs per room and 512 total.
+Each direction has a limit of 512 packets and 256 KiB per second. The service
+limit is 65,536 packets and 32 MiB per second, with a one-second burst.
+The limits bound forwarding and do not predict actual Pi throughput. Pairs
+with no two-way traffic expire after 15 seconds. Active pairs expire after
+90 seconds of inactivity in either direction. Normal exits release the slot
+early. Each relayed datagram adds 20 bytes.
 
 ## Other room types
 
@@ -150,13 +207,91 @@ The server refuses public admin bind addresses and reused room credentials.
 Inspect online and offline hosts, round-trip times, heartbeats, room codes,
 tickets, refusals and recent activity. Click a code to copy it. The IMN filter
 shows the configured reserved names. Unassigned names remain reserved.
-Player counts and game traffic are known only to the game servers.
+
+**Client connections** shows live players and successful joins by route.
+The live count includes only confirmed game connections. A dropped client
+leaves the live count while its seat is reserved. Resuming restores that
+count without adding a join. A fresh join counts again. Issuing a ticket
+alone never adds a client. Each room shows its current count under Status.
+
+Counts come from registered hosts. The dashboard shows how many online
+hosts report them. Older hosts can still register and issue tickets. They
+contribute no samples. A route with no supporting reporters shows
+**Unsupported**, or **Unknown** when no hosts report at all. The host reports
+the selected path on each confirmed game connection. A client requesting
+a punch that falls back to the relay counts under **Active relay**.
+
+The directory adds new joins from each registration's reports and keeps
+those totals until it restarts. A disconnected host drops out of the live
+counts. When it relists, existing clients reappear without another join.
+Joins during a control outage or lost before the final report can be missed.
+
+**Player ping** lists the room-local peer number, route and smoothed game
+round-trip time for every confirmed player, including the full relay trip.
+**Host RTT** measures a separate connection from the host to the directory.
+Enabled hosts refresh player data every two seconds and after seat changes.
+A missing RTT reads **Unknown**. In `/api/status`, each room's `players` is
+null without a report, empty with no active players, or an array of
+`{peer, path, ping_ms}`. The dashboard receives no player addresses, credentials
+or game packets.
 
 Pause and resume admissions for one host or the whole directory. Global
 resume preserves individual pauses. Current matches and tickets that have
 already been issued stay valid. These controls, the last 100 events and
 ten minutes of two-second samples reset on process restart. A stale action
 is rejected if another operator, host change or restart has changed its target.
+
+## Optional room passwords
+
+The [Pi setup](deploy/README.md#optional-room-passwords) includes the service
+account and storage permissions. For local development, run these commands
+once beside the configuration file.
+
+```sh
+mkdir -m 700 passwords
+(set -C; umask 077; echo '{}' > passwords/room-passwords.json)
+```
+
+Add `password_dir = "passwords"` **above** `[admin]` and `[[rooms]]`, then
+restart. Without this setting all rooms are open and the controls are hidden.
+With it the directory refuses to start if the private store is missing or
+invalid. Turning off the admin listener alone keeps all locks in effect.
+
+Use **Set password** or **Protected** in the room table to generate, replace
+or remove a password, even while the host is offline. Enter 8–128 UTF-8
+bytes, with no control characters. Case and spaces matter. Avoid reusing
+credentials. The panel rejects the current admin token and host keys.
+Copy generated passwords before saving. Only salted Argon2id hashes persist.
+The dashboard shows protections and failed attempts, never passwords or hashes.
+
+- The lock follows the configured name, including its alias. For unnamed
+  hosts the normalized host and port identify the slot. Reordering rooms
+  preserves their passwords. Renaming a room or changing an unnamed endpoint
+  creates a different identity. Secure it before starting that host.
+- On-demand slots check both creation and joining. A prompt reserves no
+  slot. The lock persists across generated codes. Use a common password for
+  interchangeable pool slots.
+- Players enter a password only on request. The directory sends frame 20 on
+  the original QUIC stream after FIND or CREATE. A client has 60 seconds to
+  send frame 21 with the UTF-8 bytes. A wrong answer closes with 110, timeout
+  with 111. Unprotected rooms keep the old exchange. Older clients cannot
+  join protected rooms. Headless Crosswind tests use `FW_ROOM_PASSWORD`.
+- The directory verifies before offering a ticket. A pending challenge or
+  offer is invalidated when the room password changes. Already-issued tickets
+  stay valid until consumed or expired. Connected players and direct resumes
+  with a valid game-server credential bypass the directory. An expired seat
+  or a fresh game process must join again using the current password.
+- There are at most 16 open prompts and 16 answers per IPv4 address or IPv6
+  /64 per 10 seconds. Two verification workers and one admin writer run off
+  the network loop. Each hash uses 19 MiB, two iterations and one lane
+  ([OWASP Argon2id guidance](https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html)).
+  Overload returns 108. A separate administrator can still rotate credentials.
+
+The authenticated `POST /api/password` endpoint accepts the current
+`instance` and `revision` from `GET /api/status`, a one-based integer
+`room` and an explicit `password` string or JSON `null` for removal.
+The directory stages changes in a private file, rechecks the revision,
+then atomically replaces the store. A stale update returns 409.
 
 ## Build and test
 
@@ -172,6 +307,8 @@ cargo build --release --locked
 rustup target add aarch64-unknown-linux-musl
 ./tools/build-pi4.sh
 ./tools/package-pi4.sh
+./tests/setup-pi.sh
+./tests/install-pi.sh
 ```
 
 The archive and its SHA-256 file are in `dist/`. Validate locally with
@@ -185,6 +322,11 @@ stock binary. See [the integration instructions](integrations/README.md)
 to build both executables outside your existing checkout.
 
 ```sh
+cargo test --locked -- --include-ignored
+# Add --outage on Linux to simulate a partial path failure and a relay blackout.
+python3 -B tests/routes.py target/release/room-directory /path/to/arena --outage --full
 python3 tests/fieldwork.py target/release/room-directory /path/to/arena-stock /path/to/arena-named
 python3 -B tests/admin.py target/release/room-directory /path/to/arena-stock
+FW_LEGACY_ARENA=/path/to/arena-stock python3 -B tests/admin.py target/release/room-directory /path/to/arena --paths
+FW_LEGACY_ARENA=/path/to/arena-stock python3 -B tests/admin.py target/release/room-directory /path/to/arena --passwords --paths
 ```

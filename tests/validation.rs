@@ -167,3 +167,14 @@ fn admin_requires_loopback_and_a_separate_private_token() {
     fs::set_permissions(f.0.join("b.key"), fs::Permissions::from_mode(0o644)).unwrap();
     check("127.0.0.1:8080", "b.key", "admin token must be private");
 }
+
+#[test]
+fn relay_port_is_unprivileged_and_separate_from_discovery() {
+    let f = Fixture::new("relay-port");
+    for port in [0, 53, 42001] {
+        f.reject(
+            &format!("relay_port = {port}\n{ROOM}"),
+            "relay_port requires",
+        );
+    }
+}

@@ -1,8 +1,14 @@
 # Start on loopback only. Set the Pi's interface address for remote access.
 listen = "127.0.0.1:42001"
+# Optional assisted IPv4 joins. See the Pi deployment guide before enabling.
+# relay_port = 42006
 # Relative paths resolve beside this file.
 certificate = "directory.pem"
 private_key = "directory.key"
+
+# Optional player passwords. Initialize room-passwords.json once (see README).
+# Keep this setting even if you turn off the dashboard.
+# password_dir = "/var/lib/room-directory/passwords"
 
 # Optional dashboard. See README.md for token setup and the SSH tunnel.
 # [admin]
