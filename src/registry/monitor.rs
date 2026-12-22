@@ -316,6 +316,14 @@ impl Registry {
         self.admission(index, name.is_none(), Err(error));
     }
 
+    // A persisted pool assignment changes the admin target even if the
+    // creator disconnects before receiving its ticket.
+    pub(super) fn assignment_published(&mut self) {
+        if let Some(m) = &mut self.monitor {
+            m.revision += 1;
+        }
+    }
+
     pub fn admission_for(&mut self, index: usize, name: Option<&str>, result: Result<(), Error>) {
         // The offer may have completed after disconnect. Don't attribute that
         // ticket or error to a different player who now occupies this slot.
@@ -345,7 +353,6 @@ impl Registry {
                 }
                 if create {
                     m.totals.created += 1;
-                    m.revision += 1;
                     self.event(index, "issued", "Room created");
                 } else {
                     self.event(index, "issued", "Ticket issued");

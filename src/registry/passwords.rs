@@ -1,6 +1,6 @@
 //! Only the directory sees room passwords. A successful challenge grants one
 //! admission attempt on this connection, never a reusable credential.
-use super::{Directory, Registry, Route};
+use super::{Directory, Registry, Route, storage};
 use crate::{
     config,
     limit::Attempts,
@@ -17,7 +17,7 @@ use std::{
     fs,
     io::Write,
     net::IpAddr,
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
@@ -182,72 +182,30 @@ impl Registry {
             } else {
                 hashes.remove(&id);
             }
-            Ok((Stage::write(&path, &hashes)?, hashes, permit))
+            let stage =
+                storage::Stage::write(&path, |file| file.write_all(&serde_json::to_vec(&hashes)?))?;
+            Ok((stage, hashes, permit))
         })
         .await
         .map_err(|_| ChangeError::Storage)?
         .map_err(|_| ChangeError::Storage)?;
-        {
+        let parent = {
             let mut reg = dir.borrow_mut();
             if !reg.current(instance, revision) {
                 return Err(ChangeError::Conflict);
             }
             let store = reg.passwords.as_mut().ok_or(ChangeError::Conflict)?;
-            fs::rename(&stage.0, &store.path).map_err(|_| ChangeError::Storage)?;
+            let parent = stage.replace().map_err(|_| ChangeError::Storage)?;
             store.hashes = hashes;
             reg.password_changed(index, protected);
-        }
-        // After rename, the live policy must match the published file even if
-        // the filesystem cannot confirm durability of the directory entry.
-        if !matches!(
-            spawn_blocking(move || fs::File::open(stage.0.parent().unwrap())?.sync_all()).await,
-            Ok(Ok(()))
-        ) {
-            eprintln!("Could not sync password_dir after publishing password change");
-        }
+            parent
+        };
+        storage::sync(parent).await;
         Ok(())
-    }
-}
-
-struct Stage(PathBuf);
-impl Stage {
-    fn write(path: &Path, hashes: &Hashes) -> anyhow::Result<Self> {
-        let suffix =
-            getrandom::u64().map_err(|_| anyhow::anyhow!("cannot stage password store"))?;
-        let tmp = path.with_extension(format!("{suffix:x}.tmp"));
-        let mut f = fs::OpenOptions::new()
-            .mode(0o600)
-            .write(true)
-            .create_new(true)
-            .open(&tmp)?;
-        let stage = Self(tmp);
-        f.write_all(&serde_json::to_vec(hashes)?)?;
-        f.sync_all()?;
-        Ok(stage)
-    }
-}
-impl Drop for Stage {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
     }
 }
 
 impl Route {
-    pub(super) fn check_current(&self, reg: &Registry) -> wire::Result<()> {
-        let slot = &reg.slots[self.index];
-        if reg.paused || slot.paused || slot.password_revision != self.password_revision {
-            return Err(Error::Locked);
-        }
-        if !slot
-            .live
-            .as_ref()
-            .is_some_and(|live| live.channel.same_channel(&self.channel))
-        {
-            return Err(Error::NotFound);
-        }
-        Ok(())
-    }
-
     pub async fn authenticate(
         &mut self,
         tx: &mut SendStream,
@@ -323,7 +281,7 @@ impl Route {
 mod tests {
     use super::*;
     use crate::registry::{Command, Registration};
-    use std::net::Ipv4Addr;
+    use std::{net::Ipv4Addr, os::unix::fs::OpenOptionsExt};
     const SECRET: &str = "ferry boat";
     const IP: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 

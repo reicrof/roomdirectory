@@ -218,8 +218,9 @@ on_demand = true
 lease_file = "/var/lib/room-directory/pool1.lease"
 ```
 
-Every waiting host needs its own writable lease path. By default the name is
-the key path with `.lease` appended. With systemd use the state directory
+Every waiting host needs its own writable lease path on a filesystem that
+supports hard links, such as ext4. The default is the key path with `.lease`
+appended. With systemd use the state directory
 shown above. The service records only the generated code before publishing
 it. A disconnect or a directory restart preserves that assignment. This
 prevents a second party from claiming a live match. An explicit host QUIT

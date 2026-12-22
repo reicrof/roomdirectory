@@ -68,13 +68,15 @@ sudo -u room-directory /usr/local/bin/room-directory --check /etc/room-directory
 ```
 
 For player-hosted rooms, launch the updated game with
-`--directory YOUR_HOSTNAME --ca directory.pem` and choose **Host Game**.
+`--directory YOUR_HOSTNAME --ca directory.pem` and choose **Host Game**
+(Tab) or **Host Dedicated Game** (F2).
 Share the four letters with friends using the same launch options.
 They can enter the code and press **Enter**. No game server key or
 router change is needed on their end. The empty-room timer starts when a code
-is issued and again when the host reports the last remote player has left.
-The local host doesn't count. Even an occupied player-hosted room expires
-after 24 hours. Dedicated hosts have no empty-room timeout.
+is issued and restarts when the last connected client leaves. F2's loopback
+client counts. The in-process Tab host, unspent tickets and reserved seats
+do not count. Even an occupied player-hosted room expires after 24 hours.
+Configured servers are exempt from both directory timeouts.
 
 Keep the admin port private. For configured servers, add `--route auto` to both the Linux server
 and each new player. Use `--route relay` on a player to test forwarding.
@@ -307,7 +309,8 @@ sudoedit /etc/room-directory/directory.toml
 - To enable `imn1` through `imn9`, add one `[[rooms]]` block per server. Give
   each a unique name, alias, host/port pair and secret. Repeat the generation
   step with each new filename. Unconfigured names stay reserved. The directory
-  accepts up to 16 rooms in total.
+  accepts up to 16 configured servers, including waiting servers, plus up to
+  16 player-hosted rooms.
 
 ## Validate and start
 
@@ -354,8 +357,10 @@ lease_file = "/var/lib/room-directory/pool1.lease"
 ```
 
 The systemd unit creates this private state directory. Keep it across
-upgrades. The lease holds the four-letter invitation so a running match
-survives a directory restart. A clean host QUIT releases the assignment.
+upgrades on a filesystem that supports atomic hard links, such as ext4.
+The service links a completed lease into place without replacing an existing
+assignment. The lease preserves the four-letter invitation across directory
+restarts. A clean host QUIT or **End** in the dashboard releases the assignment.
 If the host crashes, it resumes the same invitation when restarted. To
 retire a stale lease, first stop the host and the directory and confirm
 that the match ended. Then move its lease file aside and restart both.

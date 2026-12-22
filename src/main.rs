@@ -78,18 +78,24 @@ async fn host(
     mut tx: SendStream,
     mut rx: RecvStream,
 ) -> wire::Result<()> {
-    if let Some(name) = &reg.listed {
-        wire::send(&mut tx, &wire::listed(name)).await?;
-    }
-    if reg.wants_paths() {
-        wire::send(&mut tx, wire::REQUEST_PATHS).await?;
+    let mut expiry = Instant::now() + HEARTBEAT;
+    // Bound the initial writes even before the heartbeat loop starts.
+    timeout(REQUEST_TIMEOUT, async {
+        if let Some(name) = &reg.listed {
+            wire::send(&mut tx, &wire::listed(name)).await?;
+        }
+        if reg.wants_paths() {
+            wire::send(&mut tx, wire::REQUEST_PATHS).await?;
+        }
         if reg.wants_players() {
             wire::send(&mut tx, wire::REQUEST_PLAYERS).await?;
         }
-    }
+        Ok::<_, Error>(())
+    })
+    .await
+    .map_err(|_| Error::Expired)??;
     let mut pending: HashMap<u32, oneshot::Sender<wire::Result<()>>> = HashMap::new();
     let mut serial = 0u32;
-    let mut expiry = Instant::now() + HEARTBEAT;
     let mut since = Instant::now();
     let mut unsolicited = 0;
     let mut offers = 0;
@@ -271,7 +277,8 @@ async fn serve(endpoint: Endpoint, dir: Directory) -> Result<()> {
             _ = interrupt.recv() => break,
             _ = reap.tick() => dir.borrow_mut().expire_guests(std::time::Instant::now()),
             Some(done) = jobs.join_next(), if !jobs.is_empty() => { done?; },
-            Some(incoming) = endpoint.accept() => {
+            incoming = endpoint.accept() => {
+                let incoming = incoming.context("QUIC listener stopped unexpectedly")?;
                 if !incoming.remote_address_validated() {
                     let _ = incoming.retry();
                     continue;
@@ -375,4 +382,18 @@ async fn main() -> Result<()> {
         });
     }
     tasks.run_until(serve(endpoint, dir)).await
+}
+
+#[tokio::test]
+#[ignore = "requires a loopback UDP socket"]
+async fn closed_listener_stops_the_directory() {
+    let endpoint = Endpoint::client(([127, 0, 0, 1], 0).into()).unwrap();
+    endpoint.close(100u32.into(), b"");
+    let result = timeout(
+        Duration::from_secs(1),
+        serve(endpoint, Registry::new(vec![])),
+    )
+    .await
+    .expect("a closed listener must not leave the service running");
+    assert!(result.is_err());
 }

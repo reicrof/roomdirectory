@@ -3,6 +3,7 @@
 mod guests;
 mod monitor;
 pub mod passwords;
+mod storage;
 use crate::config::{Key, Room, reserved};
 use crate::relay::Relay;
 use crate::wire::{Assistance, Error, Result, Ticket};
@@ -13,12 +14,12 @@ use std::{
     fs,
     io::Write,
     net::{IpAddr, Ipv4Addr},
-    path::Path,
     rc::Rc,
+    sync::Arc,
     time::{Duration, Instant},
 };
 use subtle::ConstantTimeEq;
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{Mutex, mpsc, oneshot, watch};
 
 pub type Directory = Rc<RefCell<Registry>>;
 
@@ -98,6 +99,7 @@ pub struct Registry {
     monitor: Option<monitor::Monitor>,
     passwords: Option<passwords::Store>,
     slots: Vec<Slot>,
+    lease_writer: Arc<Mutex<()>>,
     next_host: usize,
     retired: VecDeque<Retired>,
 }
@@ -153,6 +155,7 @@ impl Registry {
             paused: false,
             monitor: None,
             passwords: None,
+            lease_writer: Arc::new(Mutex::new(())),
             next_host: 0,
             retired: VecDeque::new(),
         }))
@@ -359,25 +362,6 @@ impl Registry {
     }
 }
 
-// A reconnect uses the same host key as a fresh registration. Keep the
-// assignment even across a directory restart until this host explicitly quits.
-fn save_lease(path: &Path, code: &str) -> std::io::Result<()> {
-    use std::os::unix::fs::OpenOptionsExt;
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)?;
-    file.write_all(code.as_bytes())?;
-    file.sync_all()?;
-    fs::File::open(
-        path.parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new(".")),
-    )?
-    .sync_all()
-}
-
 impl Registration {
     pub fn set_endpoint(&self, endpoint: Option<Ipv4Addr>) {
         if let Some(live) = &mut self.dir.borrow_mut().slots[self.index].live {
@@ -460,6 +444,21 @@ impl Drop for Registration {
 }
 
 impl Route {
+    fn check_current(&self, reg: &Registry) -> Result<()> {
+        let slot = &reg.slots[self.index];
+        if reg.paused || slot.paused || slot.password_revision != self.password_revision {
+            return Err(Error::Locked);
+        }
+        if !slot
+            .live
+            .as_ref()
+            .is_some_and(|live| live.channel.same_channel(&self.channel))
+        {
+            return Err(Error::NotFound);
+        }
+        Ok(())
+    }
+
     pub fn allocate(&mut self, ip: IpAddr) -> Result<Option<Allocation>> {
         let mode = self.mode;
         if mode == 0 {
@@ -477,7 +476,6 @@ impl Route {
         let host = reg.slots[self.index]
             .live
             .as_ref()
-            .filter(|l| l.channel.same_channel(&self.channel))
             .and_then(|l| l.endpoint)
             .ok_or(Error::Unavailable)?;
         let mut probe = [0; 16];
@@ -502,6 +500,60 @@ impl Route {
         }))
     }
 
+    fn lease_error(&self, error: std::io::Error) -> Error {
+        eprintln!(
+            "Could not save assignment for host {} ({error})",
+            self.index + 1
+        );
+        Error::Busy
+    }
+
+    async fn assign_room(&mut self) -> Result<()> {
+        // Serialize writes even if a creator disconnects while its worker is running.
+        let writer = self.dir.borrow().lease_writer.clone();
+        let guard = writer.lock_owned().await;
+        let (path, code) = {
+            let reg = self.dir.borrow();
+            self.check_current(&reg)?;
+            let slot = &reg.slots[self.index];
+            let path = slot.room.lease.clone().ok_or(Error::Busy)?;
+            let code = slot
+                .live
+                .as_ref()
+                .and_then(|l| l.code.clone())
+                .ok_or(Error::Busy)?;
+            (path, code)
+        };
+        let (pending, _guard) = tokio::task::spawn_blocking(move || {
+            (
+                storage::Stage::write(&path, |file| file.write_all(code.as_bytes())),
+                guard,
+            )
+        })
+        .await
+        .map_err(|_| Error::Busy)?;
+        let pending = pending.map_err(|error| self.lease_error(error))?;
+        // The host or policy can change while the file is being written.
+        // Once published the assignment survives a lost creator response.
+        let parent = {
+            let mut reg = self.dir.borrow_mut();
+            self.check_current(&reg)?;
+            let slot = &mut reg.slots[self.index];
+            let live = slot.live.as_mut().ok_or(Error::NotFound)?;
+            let code = live.code.as_ref().ok_or(Error::Busy)?;
+            let announce = self.channel.try_reserve().map_err(|_| Error::Busy)?;
+            let parent = pending.create().map_err(|error| self.lease_error(error))?;
+            slot.room.name = Some(code.clone());
+            announce.send(Command::Announce(code.clone()));
+            live.creating = false;
+            self.creating = false;
+            reg.assignment_published();
+            parent
+        };
+        storage::sync(parent).await;
+        Ok(())
+    }
+
     pub async fn admit(mut self) -> Result<Vec<u8>> {
         if !self.authorized {
             return Err(Error::Denied);
@@ -520,49 +572,24 @@ impl Route {
             ))
             .map_err(|_| Error::Busy)?;
         response.await.map_err(|_| Error::NotFound)??;
-        // A delayed answer for a previous connection must never publish a
-        // ticket against a replacement server, even with the same name.
-        let mut reg = self.dir.borrow_mut();
-        // A pause can race the host's reply. Do not release that ticket.
+        let creating = self.creating;
+        if creating {
+            self.assign_room().await?;
+        }
+        // Recheck authorization and host identity after the last await.
+        let reg = self.dir.borrow();
         self.check_current(&reg)?;
-        let slot = &mut reg.slots[self.index];
-        let live = slot
-            .live
-            .as_mut()
-            .filter(|l| l.channel.same_channel(&self.channel))
-            .ok_or(Error::NotFound)?;
+        let slot = &reg.slots[self.index];
         if let Some(lease) = &slot.lease {
             if self.assistance.is_none() {
                 return Err(Error::Unavailable);
             }
             return Ok(crate::wire::guest_destination(&ticket, &lease.fingerprint));
         }
-        let created = if self.creating {
-            let code = live.code.as_ref().ok_or(Error::Busy)?;
-            let announce = self.channel.try_reserve().map_err(|_| Error::Busy)?;
-            let path = slot.room.lease.as_ref().ok_or(Error::Busy)?;
-            save_lease(path, code).map_err(|e| {
-                eprintln!(
-                    "Could not save assignment for host {} ({e})",
-                    self.index + 1
-                );
-                Error::Busy
-            })?;
-            // Persist before exposing an invite. Even if the creator loses
-            // the reply, the host can recover the code from its listing.
-            slot.room.name = Some(code.clone());
-            announce.send(Command::Announce(code.clone()));
-            live.creating = false;
-            self.creating = false;
-            Some(code.as_str())
-        } else {
-            None
-        };
+        let room = &slot.room;
+        let code = if creating { room.name.as_deref() } else { None };
         Ok(crate::wire::destination(
-            created,
-            slot.room.port,
-            &ticket,
-            &slot.room.host,
+            code, room.port, &ticket, &room.host,
         ))
     }
 }
@@ -726,6 +753,76 @@ mod tests {
         assert!(matches!(Registry::route(&dir, 7, None), Err(Error::Busy)));
         drop(retry);
         assert!(Registry::route(&dir, 7, None).is_ok());
+    }
+
+    #[tokio::test]
+    async fn cancellation_while_queued_for_storage_releases_the_waiting_slot() {
+        use std::task::{Context, Waker};
+        let dir = Registry::new(vec![pool(12)]);
+        let mut host = Registry::register(&dir, 7, &[12; 64]).unwrap();
+        let writer = dir.borrow().lease_writer.clone();
+        let _busy = writer.lock().await;
+        let route = Registry::route(&dir, 7, None).unwrap();
+        let mut pending = Box::pin(route.admit());
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(pending.as_mut().poll(&mut cx).is_pending());
+        let Ok(Command::Offer(_, ack)) = host.commands.try_recv() else {
+            panic!()
+        };
+        ack.send(Ok(())).unwrap();
+        assert!(pending.as_mut().poll(&mut cx).is_pending());
+        assert!(matches!(Registry::route(&dir, 7, None), Err(Error::Busy)));
+        drop(pending);
+        assert!(host.commands.try_recv().is_err());
+        assert!(Registry::route(&dir, 7, None).is_ok());
+    }
+
+    #[tokio::test]
+    async fn failed_lease_publication_preserves_existing_file_and_allows_retry() {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        let folder = std::env::temp_dir().join(format!("pool-{:x}", getrandom::u64().unwrap()));
+        fs::DirBuilder::new().mode(0o700).create(&folder).unwrap();
+        let path = folder.join("game.lease");
+        let mut waiting = pool(11);
+        waiting.lease = Some(path.clone());
+        let dir = Registry::new(vec![waiting]);
+        dir.borrow_mut().enable_monitor().unwrap();
+        let mut host = Registry::register(&dir, 7, &[11; 64]).unwrap();
+        let before = dir.borrow().snapshot();
+        let create = async |host: &mut Registration| {
+            let route = Registry::route(&dir, 7, None).unwrap();
+            let (reply, ()) = tokio::join!(route.admit(), async {
+                let Some(Command::Offer(_, ack)) = host.commands.recv().await else {
+                    panic!()
+                };
+                ack.send(Ok(())).unwrap();
+            });
+            reply
+        };
+
+        fs::write(&path, b"KEEP").unwrap();
+        assert_eq!(create(&mut host).await, Err(Error::Busy));
+        assert_eq!(fs::read(&path).unwrap(), b"KEEP");
+        assert_eq!(fs::read_dir(&folder).unwrap().count(), 1);
+        assert!(host.commands.try_recv().is_err());
+        assert_eq!(dir.borrow().snapshot()["revision"], before["revision"]);
+
+        fs::remove_file(&path).unwrap();
+        let reply = create(&mut host).await.unwrap();
+        assert_eq!(fs::read(&path).unwrap(), &reply[1..5]);
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        // An assignment survives even when the creator loses the response.
+        // A dashboard action for the waiting slot must already be stale.
+        assert!(!dir.borrow_mut().terminate(
+            before["instance"].as_str().unwrap(),
+            before["revision"].as_u64().unwrap(),
+            1,
+        ));
+        host.quit();
+        fs::remove_dir(folder).unwrap();
     }
 
     #[tokio::test]
