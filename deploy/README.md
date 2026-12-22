@@ -126,3 +126,69 @@ survives a directory restart. A clean host QUIT releases the assignment.
 If the host crashes, it resumes the same invitation when restarted. To
 retire a stale lease, first stop the host and the directory and confirm
 that the match ended. Then move its lease file aside and restart both.
+
+## Optional admin panel
+
+The service also contains a browser dashboard. It opens **no HTTP listener**
+unless you add an `[admin]` section. The panel binds only to loopback and
+uses a separate 64-character hexadecimal token. Keep this token private.
+Giving it to a game host or a player gives them administration rights.
+
+On the Pi, generate a new token once. The command refuses to overwrite an
+existing file. Store the token in a password manager and install it on the
+Pi with mode 0600. For example, if you generate it on the Pi, the following
+commands create the protected file and open the configuration.
+
+```sh
+sudo sh -c 'set -C; umask 077; openssl rand -hex 32 > /etc/room-directory/admin.secret' &&
+  sudo chown room-directory:room-directory /etc/room-directory/admin.secret
+sudoedit /etc/room-directory/directory.toml
+```
+
+Uncomment the three admin lines in the sample config, or add this section
+after the top-level TLS settings and before the first `[[rooms]]` entry.
+
+```toml
+[admin]
+listen = "127.0.0.1:42080"
+token_file = "admin.secret"
+```
+
+Check the configuration and restart the service. If needed, retrieve the
+token on a private terminal using `sudo cat /etc/room-directory/admin.secret`.
+Avoid pasting it in a command line, URL or shared log.
+
+```sh
+sudo -u room-directory /usr/local/bin/room-directory --check /etc/room-directory/directory.toml &&
+  sudo systemctl restart room-directory.service
+```
+
+From your workstation, replace `user@pi.local` with your SSH login on the Pi.
+Keep the tunnel open while using the panel.
+
+```sh
+ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:42080:127.0.0.1:42080 user@pi.local
+```
+
+Open [http://127.0.0.1:42080](http://127.0.0.1:42080) and paste the token
+into the sign-in form. The page keeps the token in tab memory until sign-out
+or reload. The panel uses plain HTTP inside the tunnel. Do not forward the
+admin port at the router or expose it through a public web proxy.
+
+- The live view refreshes every two seconds while visible. The chart keeps
+  ten minutes of ticket activity, and the feed keeps the 100 most recent
+  events in memory. The room table reports the directory's round trip to
+  each registered server and the age of its last heartbeat.
+- **Pause admissions** stops new tickets and room creation. A row's pause
+  applies only to that configured host, including its alias or future code.
+  Global resume preserves individual pauses. Pausing leaves existing players,
+  previously issued tickets and direct reconnects alone.
+- A directory restart resets statistics and all pauses. Named rooms and
+  saved assignments keep their existing rules. If the directory changes
+  while a confirmation is open, review the refreshed state and retry.
+- The dashboard counts issued tickets. Gameplay and player departures happen
+  on the dedicated server, so this figure cannot tell you how many players
+  are still in a match.
+
+To disable the panel, remove the admin section and restart. To revoke a
+token, replace the private token file with a fresh one and restart.

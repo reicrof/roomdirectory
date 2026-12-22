@@ -144,3 +144,26 @@ fn stored_assignment_must_be_a_unique_generated_code() {
         "duplicate lease file",
     );
 }
+
+#[test]
+fn admin_requires_loopback_and_a_separate_private_token() {
+    let f = Fixture::new("admin");
+    let check = |listen: &str, token: &str, why: &str| {
+        f.reject(
+            &format!("[admin]\nlisten='{listen}'\ntoken_file='{token}'\n{ROOM}"),
+            why,
+        );
+    };
+    for invalid in [
+        "0.0.0.0:8080",
+        "[::]:8080",
+        "192.168.1.20:8080",
+        "127.0.0.1:0",
+    ] {
+        check(invalid, "b.key", "loopback address");
+    }
+    check("127.0.0.1:8080", "a.key", "separate admin token");
+    check("[::1]:8080", "missing.key", "reading admin token");
+    fs::set_permissions(f.0.join("b.key"), fs::Permissions::from_mode(0o644)).unwrap();
+    check("127.0.0.1:8080", "b.key", "admin token must be private");
+}

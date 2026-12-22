@@ -4,6 +4,11 @@ listen = "127.0.0.1:42001"
 certificate = "directory.pem"
 private_key = "directory.key"
 
+# Optional dashboard. See README.md for token setup and the SSH tunnel.
+# [admin]
+# listen = "127.0.0.1:42080"
+# token_file = "admin.secret"
+
 [[rooms]]
 name = "imn0"
 alias = "PINE" # The same room for clients that accept only four letters or four digits.

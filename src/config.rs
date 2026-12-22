@@ -19,6 +19,7 @@ struct File {
     certificate: PathBuf,
     private_key: PathBuf,
     rooms: Vec<Entry>,
+    admin: Option<AdminEntry>,
 }
 
 #[derive(Deserialize)]
@@ -34,7 +35,20 @@ struct Entry {
     lease_file: Option<PathBuf>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AdminEntry {
+    listen: SocketAddr,
+    token_file: PathBuf,
+}
+
+pub struct Admin {
+    pub listen: SocketAddr,
+    pub token: Key,
+}
+
 pub struct Config {
+    pub admin: Option<Admin>,
     pub listen: SocketAddr,
     pub certificate: PathBuf,
     pub private_key: PathBuf,
@@ -93,8 +107,8 @@ fn private_file(path: &Path, kind: &str) -> Result<()> {
     Ok(())
 }
 
-fn read_key(path: &Path) -> Result<Key> {
-    private_file(path, "registration key")?;
+fn read_key(path: &Path, kind: &str) -> Result<Key> {
+    private_file(path, kind)?;
     let bytes = fs::read(path)?;
     let bytes = bytes
         .strip_suffix(b"\r\n")
@@ -197,7 +211,7 @@ impl Config {
                 endpoints.insert((host.clone(), entry.port)),
                 "duplicate destination for room {n}"
             );
-            let key = read_key(&base.join(entry.key_file))
+            let key = read_key(&base.join(entry.key_file), "registration key")
                 .with_context(|| format!("room {n} registration key"))?;
             ensure!(
                 !rooms.iter().any(|r: &Room| r.key == key),
@@ -212,10 +226,29 @@ impl Config {
                 lease,
             });
         }
+        let admin = if let Some(a) = file.admin {
+            ensure!(
+                a.listen.ip().is_loopback() && a.listen.port() != 0,
+                "admin listener requires a loopback address and a nonzero port"
+            );
+            let token =
+                read_key(&base.join(a.token_file), "admin token").context("reading admin token")?;
+            ensure!(
+                !rooms.iter().any(|r| r.key == token),
+                "use a separate admin token, never a room key"
+            );
+            Some(Admin {
+                listen: a.listen,
+                token,
+            })
+        } else {
+            None
+        };
         let private_key = base.join(file.private_key);
         private_file(&private_key, "TLS private key")?;
         Ok(Self {
             listen: file.listen,
+            admin,
             certificate: base.join(file.certificate),
             private_key,
             rooms,

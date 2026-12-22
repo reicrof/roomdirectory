@@ -120,9 +120,43 @@ The service uses one Tokio event loop, limits concurrent control sessions
 to 48, requires QUIC address validation and allows 32 connection attempts
 per 10 seconds per IPv4 address or IPv6 /64. Requests and ticket offers
 have five-second deadlines. Eight seconds without a host heartbeat removes
-its live listing. The service does not log secrets or tickets. It has no
-HTTP admin endpoint. Source code in this crate forbids unsafe Rust. The
+its live listing. The service does not log secrets or tickets. The admin
+listener is disabled by default. Source code in this crate forbids unsafe Rust. The
 QUIC and TLS libraries use their own native platform and crypto code.
+
+## Live admin dashboard
+
+The dashboard ships inside the executable. It requires no additional web
+server or frontend build. For a local checkout, generate a private token file
+in the same directory as your config. The command refuses to overwrite a file.
+
+```sh
+(set -C; umask 077; openssl rand -hex 32 > admin.secret)
+```
+
+Place the following section after the TLS settings and before `[[rooms]]`.
+
+```toml
+[admin]
+listen = "127.0.0.1:42080"
+token_file = "admin.secret"
+```
+
+Start the directory and open [the local dashboard](http://127.0.0.1:42080).
+Sign in with the token from the file. For remote access use the
+[Pi SSH tunnel instructions](deploy/README.md#optional-admin-panel).
+The server refuses public admin bind addresses and reused room credentials.
+
+Inspect online and offline hosts, round-trip times, heartbeats, room codes,
+tickets, refusals and recent activity. Click a code to copy it. The IMN filter
+shows the configured reserved names. Unassigned names remain reserved.
+Player counts and game traffic are known only to the game servers.
+
+Pause and resume admissions for one host or the whole directory. Global
+resume preserves individual pauses. Current matches and tickets that have
+already been issued stay valid. These controls, the last 100 events and
+ten minutes of two-second samples reset on process restart. A stale action
+is rejected if another operator, host change or restart has changed its target.
 
 ## Build and test
 
@@ -152,4 +186,5 @@ to build both executables outside your existing checkout.
 
 ```sh
 python3 tests/fieldwork.py target/release/room-directory /path/to/arena-stock /path/to/arena-named
+python3 -B tests/admin.py target/release/room-directory /path/to/arena-stock
 ```

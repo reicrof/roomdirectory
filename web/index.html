@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>RoomDirectory · Admin</title>
+<link rel="stylesheet" href="/style.css">
+<script defer src="/app.js"></script>
+</head>
+<body>
+<svg class="symbols" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+  <symbol id="logo" viewBox="0 0 32 32"><path fill="currentColor" stroke="none" d="M2 8 16 1l14 7-14 7zM2 13l14 7 14-7v5l-14 7-14-7zM2 22l14 7 14-7v3l-14 7-14-7z"/></symbol>
+  <symbol id="time" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 6.5V12l3.5 2"/></symbol>
+  <symbol id="exit" viewBox="0 0 24 24"><path d="M10 4H4v16h6m-1-8h12m-5-5 5 5-5 5"/></symbol>
+  <symbol id="pause" viewBox="0 0 24 24"><path stroke-width="3.5" d="M8 5v14M16 5v14"/></symbol>
+  <symbol id="play" viewBox="0 0 24 24"><path fill="currentColor" d="M6 4v16l13-8z"/></symbol>
+  <symbol id="arrow" viewBox="0 0 24 24"><path d="M4 12h16m-6-6 6 6-6 6"/></symbol>
+  <symbol id="look" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 5 5"/></symbol>
+  <symbol id="host" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="6.5" rx="1.5"/><rect x="3" y="13.5" width="18" height="6.5" rx="1.5"/><path d="M6.5 7.25H8m-1.5 9.5H8"/></symbol>
+  <symbol id="ticket" viewBox="0 0 24 24"><path d="M3 5h18v4a3 3 0 0 0 0 6v4H3v-4a3 3 0 0 0 0-6zM14 6v2m0 3v2m0 3v2"/></symbol>
+  <symbol id="block" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="m6 6 12 12"/></symbol>
+  <symbol id="pulse" viewBox="0 0 24 24"><path d="M2 12h5l3-9 4 18 3-9h5"/></symbol>
+  <symbol id="copy" viewBox="0 0 24 24"><rect x="8" y="8" width="13" height="13" rx="2"/><path d="M15 5V3H3v12h2"/></symbol>
+  <symbol id="key" viewBox="0 0 24 24"><circle cx="8" cy="15" r="5"/><path d="m12 12 9-9m-3 3 3 3m-6 0 2 2"/></symbol>
+</svg>
+<header>
+  <div class="wrap head">
+    <div class="brand"><svg><use href="#logo"/></svg>RoomDirectory<span>Admin</span></div>
+    <div id="connection" hidden>
+      <span id="live"><i></i><span>Live</span></span>
+      <span id="uptime" title="Directory uptime"><svg><use href="#time"/></svg><span></span></span>
+      <button id="signout"><svg><use href="#exit"/></svg>Sign out</button>
+    </div>
+  </div>
+</header>
+
+<main id="login">
+  <form id="unlock" class="card">
+    <svg class="key"><use href="#key"/></svg>
+    <h1>Directory access</h1>
+    <p>Enter the admin token for this directory.</p>
+    <label for="token">Admin token</label>
+    <input id="token" type="password" autocomplete="off" autocapitalize="none" spellcheck="false" required autofocus>
+    <p class="error" role="alert" id="login-error" hidden></p>
+    <button class="primary">Open dashboard <svg><use href="#arrow"/></svg></button>
+    <small>The token stays in this tab until you sign out or reload.</small>
+  </form>
+</main>
+
+<main id="dashboard" class="wrap" hidden>
+  <div class="title">
+    <h1>Overview</h1>
+    <div><span id="mode"></span><button id="global"></button></div>
+  </div>
+  <div class="notice" hidden id="offline" role="alert">Connection lost. Showing the last update. Retrying…</div>
+  <div class="notice maintenance" hidden id="maintenance">New admissions paused. Current matches continue.</div>
+  <div class="workspace">
+    <div class="left">
+      <section class="card report" aria-label="Admission statistics">
+        <div class="summary">
+          <div><span>Hosts online</span><strong id="online-count"></strong></div>
+          <div><span>Tickets issued</span><strong id="issued"></strong></div>
+          <div><span>Requests denied</span><strong id="denied"></strong></div>
+          <div><span>Rooms created</span><strong id="created"></strong></div>
+        </div>
+        <div class="chart-head">
+          <h2>Admission traffic</h2>
+          <div class="legend"><span>Issued</span><span>Denied</span></div>
+          <div class="range" aria-label="Chart window"><button data-min="1" aria-pressed="true">1 min</button><button data-min="5">5 min</button><button data-min="10">10 min</button></div>
+        </div>
+        <canvas id="chart" height="156" role="img" aria-label="Issued and denied requests over time"></canvas>
+      </section>
+      <section class="card rooms">
+        <div class="section-head">
+          <h2>Rooms <span id="count"></span></h2>
+          <div class="tools">
+            <label class="search"><svg><use href="#look"/></svg><input id="search" type="search" placeholder="Find room or host" aria-label="Find room or host"></label>
+            <select id="filter" aria-label="Filter rooms"><option value="all">All rooms</option><option value="online">Online</option><option value="offline">Offline</option><option value="paused">Paused</option><option value="reserved">IMN codes</option></select>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table><thead><tr><th>Room</th><th>Host</th><th>Status</th><th title="Host round trip and last heartbeat">Link</th><th>Tickets</th><th>Admissions</th></tr></thead><tbody id="rows"></tbody></table>
+          <p class="empty" hidden id="no-rooms">No rooms match these filters.</p>
+        </div>
+      </section>
+    </div>
+    <aside class="card stream">
+      <div class="section-head">
+        <h2><svg><use href="#pulse"/></svg>Activity</h2>
+        <select id="event-filter" aria-label="Filter activity"><option value="all">All events</option><option value="hosts">Hosts</option><option value="issued">Issued</option><option value="denied">Denied</option><option value="control">Controls</option></select>
+      </div>
+      <ol id="feed" aria-label="Recent activity" tabindex="0"></ol>
+      <p id="no-events" class="empty" hidden>No matching events yet.</p>
+      <div class="footnote"><span id="feed-count"></span><span>Local time</span></div>
+    </aside>
+  </div>
+  <footer><span id="counters"></span><span>Tickets measure admissions. Player counts stay with the game server.</span></footer>
+</main>
+<dialog id="confirm">
+  <h2 id="confirm-title"></h2>
+  <p id="confirm-message"></p>
+  <div><button id="cancel">Cancel</button><button id="apply" class="primary"></button></div>
+</dialog>
+<div hidden role="status" id="toast"></div>
+</body>
+</html>

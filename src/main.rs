@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod admin;
 mod config;
 mod limit;
 mod registry;
@@ -70,7 +71,12 @@ fn transport(config: &Config) -> Result<ServerConfig> {
     Ok(server)
 }
 
-async fn host(reg: &mut Registration, mut tx: SendStream, mut rx: RecvStream) -> wire::Result<()> {
+async fn host(
+    conn: &Connection,
+    reg: &mut Registration,
+    mut tx: SendStream,
+    mut rx: RecvStream,
+) -> wire::Result<()> {
     if let Some(name) = &reg.listed {
         wire::send(&mut tx, &wire::listed(name)).await?;
     }
@@ -117,7 +123,10 @@ async fn host(reg: &mut Registration, mut tx: SendStream, mut rx: RecvStream) ->
             }
         };
         match wire::from_host(&frame)? {
-            FromHost::Beat => expiry = Instant::now() + HEARTBEAT,
+            FromHost::Beat => {
+                reg.heartbeat(conn.rtt());
+                expiry = Instant::now() + HEARTBEAT;
+            }
             FromHost::Issued(id, status) => {
                 if let Some(reply) = pending.remove(&id) {
                     let _ = reply.send(status);
@@ -142,28 +151,36 @@ async fn session(conn: &Connection, dir: Directory) -> wire::Result<()> {
     let (mut tx, rx, protocol, op) = timeout(REQUEST_TIMEOUT, first)
         .await
         .map_err(|_| Error::Expired)??;
-    let route = match op {
+    let name = match op {
         Request::Register(key) => {
-            let mut reg = Registry::register(&dir, protocol, &key)?;
-            let result = host(&mut reg, tx, rx).await;
+            let mut reg = Registry::register(&dir, protocol, &key)
+                .inspect_err(|_| dir.borrow_mut().refused_host())?;
+            let result = host(conn, &mut reg, tx, rx).await;
             if matches!(conn.close_reason(), Some(quinn::ConnectionError::ApplicationClosed(reason)) if reason.error_code == 100u32.into())
             {
                 reg.quit();
             }
             return result;
         }
-        Request::Find(name) => Registry::route(&dir, protocol, Some(&name))?,
-        Request::Create => Registry::route(&dir, protocol, None)?,
+        Request::Find(name) => Some(name),
+        Request::Create => None,
     };
+    let create = name.is_none();
+    let route = Registry::route(&dir, protocol, name.as_deref()).inspect_err(|&e| {
+        dir.borrow_mut().rejected(name.as_deref(), e);
+    })?;
+    let index = route.index;
     let admit = async {
         let result = route.admit().await?;
         wire::send(&mut tx, &result).await
     };
-    tokio::select! {
+    let result = tokio::select! {
         biased;
-        _ = conn.closed() => return Ok(()),
-        sent = timeout(REQUEST_TIMEOUT,admit) => sent.map_err(|_| Error::Busy)??,
-    }
+        _ = conn.closed() => Err(Error::Expired),
+        sent = timeout(REQUEST_TIMEOUT,admit) => sent.unwrap_or(Err(Error::Busy)),
+    };
+    dir.borrow_mut().admission(Some(index), create, result);
+    result?;
     // Closing QUIC immediately can discard RESULT before the peer has read it.
     // The native client closes discovery as soon as it starts dialing the game.
     let _ = timeout(REQUEST_TIMEOUT, conn.closed()).await;
@@ -188,6 +205,7 @@ async fn serve(endpoint: Endpoint, dir: Directory) -> Result<()> {
                     continue;
                 }
                 if jobs.len() >= CONNECTIONS || !attempts.allow(incoming.remote_address().ip(),std::time::Instant::now()) {
+                    dir.borrow_mut().throttled();
                     incoming.refuse();
                     continue;
                 }
@@ -234,7 +252,22 @@ async fn main() -> Result<()> {
         return Ok(());
     }
     let endpoint = Endpoint::server(server, config.listen).context("cannot bind QUIC listener")?;
-    LocalSet::new()
-        .run_until(serve(endpoint, Registry::new(config.rooms)))
-        .await
+    let dir = Registry::new(config.rooms);
+    let tasks = LocalSet::new();
+    if let Some(panel) = config.admin {
+        let listener = tokio::net::TcpListener::bind(panel.listen)
+            .await
+            .context("cannot bind admin listener")?;
+        dir.borrow_mut().enable_monitor()?;
+        eprintln!("Admin panel on http://{}", panel.listen);
+        let directory = dir.clone();
+        // Keep browser connections separate from QUIC sessions. Dropping
+        // the LocalSet on shutdown also closes the loopback listener.
+        tasks.spawn_local(async move {
+            if let Err(error) = admin::serve(listener, panel.token, directory).await {
+                eprintln!("Admin listener stopped ({error})");
+            }
+        });
+    }
+    tasks.run_until(serve(endpoint, dir)).await
 }

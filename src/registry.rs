@@ -1,5 +1,6 @@
 //! One slot per operator-approved destination. The registration owns its
 //! listing, while an unfinished CREATE owns only a provisional random code.
+mod monitor;
 use crate::config::{Key, Room, reserved};
 use crate::wire::{Error, Result, Ticket};
 use std::{
@@ -22,6 +23,9 @@ pub enum Command {
 }
 
 struct Online {
+    since: Instant,
+    heartbeat: Instant,
+    rtt_ms: Option<f64>,
     protocol: u32,
     channel: mpsc::Sender<Command>,
     code: Option<String>,
@@ -29,11 +33,15 @@ struct Online {
 }
 
 struct Slot {
+    paused: bool,
+    issued: u64,
     room: Room,
     live: Option<Online>,
 }
 
 pub struct Registry {
+    paused: bool,
+    monitor: Option<monitor::Monitor>,
     slots: Vec<Slot>,
     next_host: usize,
     retired: VecDeque<(Instant, String)>,
@@ -48,7 +56,7 @@ pub struct Registration {
 
 pub struct Route {
     dir: Directory,
-    index: usize,
+    pub index: usize,
     channel: mpsc::Sender<Command>,
     creating: bool,
 }
@@ -57,10 +65,17 @@ impl Registry {
     pub fn new(rooms: Vec<Room>) -> Directory {
         let slots = rooms
             .into_iter()
-            .map(|room| Slot { room, live: None })
+            .map(|room| Slot {
+                room,
+                live: None,
+                paused: false,
+                issued: 0,
+            })
             .collect();
         Rc::new(RefCell::new(Self {
             slots,
+            paused: false,
+            monitor: None,
             next_host: 0,
             retired: VecDeque::new(),
         }))
@@ -121,11 +136,15 @@ impl Registry {
         let listed = reg.slots[index].room.alias.clone().or_else(|| code.clone());
         let (channel, commands) = mpsc::channel(crate::CONNECTIONS);
         reg.slots[index].live = Some(Online {
+            since: Instant::now(),
+            heartbeat: Instant::now(),
+            rtt_ms: None,
             protocol,
             channel,
             code,
             creating: false,
         });
+        reg.registered(index);
         Ok(Registration {
             dir: dir.clone(),
             index,
@@ -138,6 +157,9 @@ impl Registry {
     // destination, name, executable or launch arguments are accepted.
     pub fn route(dir: &Directory, protocol: u32, name: Option<&str>) -> Result<Route> {
         let mut reg = dir.borrow_mut();
+        if reg.paused {
+            return Err(Error::Locked);
+        }
         let index = if let Some(name) = name {
             reg.slots
                 .iter()
@@ -159,7 +181,8 @@ impl Registry {
                 .map(|i| (i + reg.next_host) % count)
                 .find(|&i| {
                     let s = &reg.slots[i];
-                    s.room.lease.is_some()
+                    !s.paused
+                        && s.room.lease.is_some()
                         && s.live
                             .as_ref()
                             .is_some_and(|l| l.protocol == protocol && l.code.is_none())
@@ -172,6 +195,9 @@ impl Registry {
             live.code = Some(code);
             index
         };
+        if reg.slots[index].paused {
+            return Err(Error::Locked);
+        }
         let channel = reg.slots[index]
             .live
             .as_ref()
@@ -207,6 +233,12 @@ fn save_lease(path: &Path, code: &str) -> std::io::Result<()> {
 }
 
 impl Registration {
+    pub fn heartbeat(&self, rtt: Duration) {
+        if let Some(live) = &mut self.dir.borrow_mut().slots[self.index].live {
+            live.heartbeat = Instant::now();
+            live.rtt_ms = Some((rtt.as_secs_f64() * 10000.).round() / 10.);
+        }
+    }
     pub fn quit(&self) {
         let mut reg = self.dir.borrow_mut();
         let room = &mut reg.slots[self.index].room;
@@ -228,6 +260,7 @@ impl Registration {
 impl Drop for Registration {
     fn drop(&mut self) {
         let mut reg = self.dir.borrow_mut();
+        reg.disconnected(self.index);
         let slot = &mut reg.slots[self.index];
         let old = slot.live.take();
         if slot.room.name.is_none()
@@ -251,6 +284,10 @@ impl Route {
         // A delayed answer for a previous connection must never publish a
         // ticket against a replacement server, even with the same name.
         let mut reg = self.dir.borrow_mut();
+        // A pause can race the host's reply. Do not release that ticket.
+        if reg.paused || reg.slots[self.index].paused {
+            return Err(Error::Locked);
+        }
         let slot = &mut reg.slots[self.index];
         let live = slot
             .live
@@ -475,5 +512,61 @@ mod tests {
         assert!(again.listed.is_none());
         assert!(!dir.borrow().available(&code));
         assert!(Registry::route(&dir, 7, None).is_ok());
+    }
+
+    #[tokio::test]
+    async fn pause_while_offering_blocks_ticket_and_releases_waiting_host() {
+        let dir = Registry::new(vec![pool(10)]);
+        dir.borrow_mut().enable_monitor().unwrap();
+        let mut reg = Registry::register(&dir, 7, &[10; 64]).unwrap();
+        let status = dir.borrow().snapshot();
+        let id = status["instance"].as_str().unwrap();
+        let revision = status["revision"].as_u64().unwrap();
+        let route = Registry::route(&dir, 7, None).unwrap();
+        let (reply, ()) = tokio::join!(route.admit(), async {
+            let Some(Command::Offer(_, ack)) = reg.commands.recv().await else {
+                panic!()
+            };
+            assert!(dir.borrow_mut().set_paused(id, revision, Some(1), true));
+            ack.send(Ok(())).unwrap();
+        });
+        assert_eq!(reply, Err(Error::Locked));
+        assert!(matches!(Registry::route(&dir, 7, None), Err(Error::Busy)));
+        assert!(
+            dir.borrow_mut()
+                .set_paused(id, revision + 1, Some(1), false)
+        );
+        assert!(Registry::route(&dir, 7, None).is_ok());
+        assert!(reg.commands.try_recv().is_err());
+    }
+
+    #[test]
+    fn monitoring_keeps_bounded_history_and_omits_stale_or_private_data() {
+        let mut spec = room(1, Some("IMN4"));
+        spec.key = [b'a'; 64];
+        let dir = Registry::new(vec![spec]);
+        dir.borrow_mut().enable_monitor().unwrap();
+        let _reg = Registry::register(&dir, 7, &[b'a'; 64]).unwrap();
+        let mut reg = dir.borrow_mut();
+        for _ in 0..120 {
+            reg.admission(Some(0), false, Ok(()));
+        }
+        reg.rejected(Some("UNTRUSTED"), Error::NotFound);
+        let first = reg.snapshot();
+        assert_eq!(first["events"].as_array().unwrap().len(), 100);
+        assert_eq!(first["totals"]["issued"], 120);
+        assert_eq!(first["series"][299], serde_json::json!([120, 1]));
+        assert!(!first.to_string().contains("UNTRUSTED"));
+        assert!(!first.to_string().contains(&"a".repeat(64)));
+        reg.monitor.as_mut().unwrap().start -= Duration::from_secs(600);
+        let later = reg.snapshot();
+        assert!(
+            later["series"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|v| v == &serde_json::json!([0, 0]))
+        );
+        assert_eq!(later["totals"], first["totals"]);
     }
 }
