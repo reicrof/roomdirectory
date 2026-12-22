@@ -17,10 +17,13 @@ pub enum Error {
     BadPassword = 110,
     PromptExpired = 111,
     Unavailable = 112,
+    HostingDisabled = 113,
+    HostExpired = 115,
 }
 
 pub enum Request {
     Register(Key, bool),
+    Host([u8; 32], [u8; 32]),
     Find(String),
     Create,
     Assisted(Option<String>, u8),
@@ -36,6 +39,13 @@ pub fn request(data: &[u8]) -> Result<(u32, Request)> {
     }
     let op = match *kind {
         8 | 25 => Request::Register(tail.try_into().map_err(|_| Error::Denied)?, *kind == 25),
+        31 if tail.len() == 64 => {
+            let (fingerprint, resume) = tail.split_at(32);
+            if fingerprint == [0; 32] || resume == [0; 32] || fingerprint == resume {
+                return Err(Error::Malformed);
+            }
+            Request::Host(fingerprint.try_into().unwrap(), resume.try_into().unwrap())
+        }
         10 => Request::Find(canonical(tail).ok_or(Error::NotFound)?),
         18 if tail.is_empty() => Request::Create,
         26 | 27 => {
@@ -167,6 +177,7 @@ impl Assistance {
             11 => 28, // OFFER
             13 => 29, // RESULT
             19 => 30, // CREATED
+            32 => 32, // Player hosts always use rendezvous, never a supplied address.
             _ => unreachable!(),
         };
         let mut frame = Vec::with_capacity(35 + message.len());
@@ -185,6 +196,10 @@ pub fn offer(id: u32, ticket: &Ticket, assistance: Option<Assistance>) -> Vec<u8
         route.wrap(&mut result);
     }
     result
+}
+
+pub fn guest_destination(ticket: &Ticket, fingerprint: &[u8; 32]) -> Vec<u8> {
+    [&[32][..], ticket, fingerprint].concat()
 }
 
 pub fn destination(created: Option<&str>, port: u16, ticket: &Ticket, host: &str) -> Vec<u8> {
@@ -231,6 +246,22 @@ pub async fn send(stream: &mut SendStream, data: &[u8]) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn host_registration_is_exactly_a_fingerprint_and_distinct_private_token() {
+        let mut frame = [&[31, 0, 0, 0, 1][..], &[1; 32], &[2; 32]].concat();
+        assert!(matches!(request(&frame),Ok((1,Request::Host(f,s))) if f==[1;32] && s==[2;32]));
+        for length in 0..frame.len() {
+            assert!(request(&frame[..length]).is_err());
+        }
+        frame.push(0);
+        assert!(request(&frame).is_err());
+        frame.pop();
+        frame[37..].fill(1);
+        assert!(request(&frame).is_err());
+        frame[37..].fill(0);
+        assert!(request(&frame).is_err());
+    }
+
     use super::*;
     #[test]
     fn heartbeat_path_mask_and_field_order() {

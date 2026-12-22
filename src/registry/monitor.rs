@@ -1,6 +1,6 @@
 //! Operator-visible state is bounded, process-local and independent of the
-//! match. Only configured names, never user-supplied strings or credentials,
-//! enter the activity feed. Admissions count ticket responses, not players.
+//! match. Only configured names and directory-issued codes enter the
+//! activity feed. Admissions count ticket responses, not players.
 use super::{Error, Registration, Registry, Slot};
 use crate::wire::{PATH_NAMES, Paths, Player};
 use serde::Serialize;
@@ -79,7 +79,9 @@ impl Slot {
 
     fn status(&self, index: usize, protected: bool) -> Value {
         let live = self.live.as_ref();
-        let mode = if self.room.lease.is_some() {
+        let mode = if self.guest {
+            "guest"
+        } else if self.room.lease.is_some() {
             "pool"
         } else if self.room.name.is_some() {
             "named"
@@ -88,7 +90,8 @@ impl Slot {
         };
         json!({
             "id":index+1, "name":self.display_name(), "alias":self.room.alias,
-            "mode": mode, "host":self.room.host, "port":self.room.port,
+            "mode": mode, "host":if self.guest { "Player" } else { &self.room.host },
+            "port":(!self.guest).then_some(self.room.port),
             "online":live.is_some(), "paused":self.paused, "issued": self.issued,
             "paths":live.and_then(|l| l.paths).map(|paths| by_path(|i| json!(paths[i].map(|p| p.active)))),
             "players":live.and_then(|l| l.players.as_ref()).map(|list| list.iter().map(Player::status).collect::<Vec<_>>()),
@@ -281,6 +284,14 @@ impl Registry {
         self.admission(index, name.is_none(), Err(error));
     }
 
+    pub fn admission_for(&mut self, index: usize, name: Option<&str>, result: Result<(), Error>) {
+        // The offer may have completed after disconnect. Don't attribute that
+        // ticket or error to a different player who now occupies this slot.
+        let slot = &self.slots[index];
+        let current = !slot.guest || name.is_some() && slot.display_name() == name;
+        self.admission(current.then_some(index), name.is_none(), result);
+    }
+
     pub fn admission(&mut self, index: Option<usize>, create: bool, result: Result<(), Error>) {
         let Some(m) = &mut self.monitor else { return };
         let sample = m.start.elapsed().as_secs() / SAMPLE_SECONDS;
@@ -324,6 +335,8 @@ impl Registry {
                     Error::Busy => "Service busy",
                     Error::Full => "Room full",
                     Error::Locked => "Admissions locked",
+                    Error::HostExpired => "Temporary room expired",
+                    Error::HostingDisabled => "Player hosting disabled",
                     Error::Denied => "Request denied",
                     Error::Expired => "Request expired",
                     Error::Malformed => "Invalid request",
@@ -339,13 +352,26 @@ impl Registry {
             .as_ref()
             .expect("admin listener requires monitor");
         let uptime = m.start.elapsed().as_secs();
+        // Vacant guest slots are capacity, not offline hosts. Keep the original
+        // one-based slot ID for actions even when this leaves gaps in the list.
+        let (mut active, mut reserved) = (0usize, 0usize);
         let rooms: Vec<_> = self
             .slots
             .iter()
             .enumerate()
-            .map(|(i, s)| s.status(i, self.protected(i)))
+            .filter_map(|(i, s)| {
+                if s.guest {
+                    if s.live.is_none() {
+                        reserved += usize::from(s.lease.is_some());
+                        return None;
+                    }
+                    active += 1;
+                }
+                Some(s.status(i, !s.guest && self.protected(i)))
+            })
             .collect();
         json!({"passwords_enabled":self.passwords.is_some(), "instance":m.instance,"revision":m.revision,"paused":self.paused,
+               "guest_hosting":{"enabled": self.guest_enabled, "limit": self.guest_limit, "active":active, "reserved":reserved},
                "time":now(),"uptime_s":uptime,"rooms":rooms,"totals":m.totals,
                "paths":m.paths(&self.slots),"events":m.events,"sample_s":SAMPLE_SECONDS,
                "series":m.series(uptime/SAMPLE_SECONDS)})
@@ -373,6 +399,27 @@ impl Registry {
         }
     }
 
+    pub fn set_guest_hosting(&mut self, instance: &str, revision: u64, enabled: bool) -> bool {
+        let Some(m) = &mut self.monitor else {
+            return false;
+        };
+        if self.guest_limit == 0 || m.instance != instance || m.revision != revision {
+            return false;
+        }
+        self.guest_enabled = enabled;
+        m.revision += 1;
+        self.event(
+            None,
+            "control",
+            if enabled {
+                "Player hosting resumed"
+            } else {
+                "Player hosting paused"
+            },
+        );
+        true
+    }
+
     pub fn set_paused(
         &mut self,
         instance: &str,
@@ -387,10 +434,13 @@ impl Registry {
             return false;
         }
         let index = if let Some(id) = room {
-            if id == 0 || id > self.slots.len() {
+            let Some(slot) = id.checked_sub(1).and_then(|i| self.slots.get_mut(i)) else {
+                return false;
+            };
+            if slot.guest && slot.live.is_none() {
                 return false;
             }
-            self.slots[id - 1].paused = paused;
+            slot.paused = paused;
             Some(id - 1)
         } else {
             self.paused = paused;
@@ -408,6 +458,85 @@ impl Registry {
         );
         true
     }
+}
+
+#[test]
+fn player_hosting_requires_configuration_and_a_current_revision() {
+    let dir = Registry::new(vec![]);
+    let mut reg = dir.borrow_mut();
+    reg.enable_monitor().unwrap();
+    let before = reg.snapshot();
+    let instance = before["instance"].as_str().unwrap();
+    assert_eq!(
+        before["guest_hosting"],
+        json!({"enabled":false, "limit":0, "active":0, "reserved":0})
+    );
+    assert!(!reg.set_guest_hosting(instance, 0, true));
+    reg.enable_guests(2);
+    assert!(!reg.set_guest_hosting("old instance", 0, false));
+    assert!(reg.set_guest_hosting(instance, 0, false));
+    assert!(!reg.set_guest_hosting(instance, 0, true));
+    assert!(!reg.set_paused(instance, 1, Some(1), true));
+    let paused = reg.snapshot();
+    assert_eq!(paused["paused"], false);
+    assert_eq!(paused["guest_hosting"]["enabled"], false);
+    assert_eq!(paused["events"][0]["message"], "Player hosting paused");
+    assert_eq!(paused["rooms"], json!([]));
+    assert!(reg.set_guest_hosting(instance, 1, true));
+    assert_eq!(reg.snapshot()["guest_hosting"]["enabled"], true);
+}
+
+#[test]
+fn temporary_rooms_have_private_endpoints_and_stable_admin_targets() {
+    let dir = Registry::new(vec![]);
+    dir.borrow_mut().enable_guests(2);
+    dir.borrow_mut().enable_monitor().unwrap();
+    let snapshot = || dir.borrow().snapshot();
+    let first = snapshot();
+    let instance = first["instance"].as_str().unwrap();
+    let guest = |id| {
+        let ip = std::net::Ipv4Addr::new(192, 0, 2, id).into();
+        Registry::register_guest(&dir, 7, ip, [id; 32], [id + 2; 32]).unwrap()
+    };
+    let a = guest(1);
+    let b = guest(2);
+    let live = snapshot();
+    assert_eq!(live["guest_hosting"]["active"], 2);
+    assert!(!live.to_string().contains("192.0.2."));
+    let revision = live["revision"].as_u64().unwrap();
+    assert!(!dir.borrow_mut().set_guest_hosting(instance, 0, false));
+    drop(a);
+    let offline = snapshot();
+    assert_eq!(offline["guest_hosting"]["active"], 1);
+    assert_eq!(offline["guest_hosting"]["reserved"], 1);
+    assert_eq!(offline["rooms"].as_array().unwrap().len(), 1);
+    let row = &offline["rooms"][0];
+    assert_eq!(row["id"], b.index + 1);
+    assert_eq!(row["mode"], "guest");
+    assert_eq!(row["host"], "Player");
+    assert!(row["port"].is_null());
+    assert_eq!(row["protected"], false);
+    assert_eq!(row["name"], b.listed.as_deref().unwrap());
+    let mut reg = dir.borrow_mut();
+    assert!(!reg.set_paused(instance, revision, Some(b.index + 1), true));
+    let current = offline["revision"].as_u64().unwrap();
+    assert!(reg.set_paused(instance, current, Some(b.index + 1), true));
+    // A late response for a former occupant must not identify the new host.
+    reg.admission_for(b.index, Some("PREVIOUS"), Err(Error::Expired));
+    let state = reg.snapshot();
+    assert_eq!(state["rooms"][0]["paused"], true);
+    assert_eq!(state["totals"]["denied"], 1);
+    assert!(state["events"][0]["name"].is_null());
+    assert!(state["events"][0]["room"].is_null());
+    drop(reg);
+    drop(b);
+    let back = guest(2);
+    assert_eq!(row["name"], back.listed.as_deref().unwrap());
+    assert_eq!(snapshot()["rooms"][0]["paused"], true);
+    back.quit();
+    drop(back);
+    let _next = guest(3);
+    assert_eq!(snapshot()["rooms"][0]["paused"], false);
 }
 
 #[test]

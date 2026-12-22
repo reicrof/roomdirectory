@@ -89,6 +89,8 @@ if $fresh; then
 listen = "0.0.0.0:42001"
 # Uncomment to share the discovery socket for IPv4 hole punching and relay.
 # relay_port = 42001
+# With relay_port, any compatible client can host code-only rooms (1-16, default 0).
+# guest_rooms = 4
 certificate = "directory.pem"
 private_key = "directory.key"
 password_dir = "$state/passwords"

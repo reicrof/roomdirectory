@@ -10,6 +10,8 @@
     .map(n => String(n).padStart(2, "0")).join(":");
   const localTime = seconds => new Date(seconds * 1000).toTimeString().slice(0, 8);
   const label = room => room.name || "Host " + room.id;
+  // IDs refer to slots. Empty player slots are omitted from the room list.
+  const roomById = id => state.rooms.find(room => room.id === id);
 
   function el(tag, text, cls) {
     const item = document.createElement(tag);
@@ -67,6 +69,7 @@
     const headers = { Authorization: "Bearer " + key };
     const options = { signal: controller.signal, headers, cache: "no-store", redirect: "error" };
     const passwordChange = change && "password" in change;
+    const hostingChange = change && "enabled" in change;
     const previousFocus = document.activeElement;
     if (change) {
       headers["Content-Type"] = "application/json";
@@ -75,7 +78,8 @@
       setEnabled(false);
     }
     try {
-      const url = passwordChange ? "/api/password" : change ? "/api/admission" : "/api/status";
+      const url = passwordChange ? "/api/password" : hostingChange ? "/api/hosting"
+        : change ? "/api/admission" : "/api/status";
       const response = await fetch(url, options);
       if (id !== session || controller !== request) return;
       if (response.status === 401) return signOut("Check your admin token and try again.");
@@ -110,9 +114,10 @@
       render();
       setEnabled(true);
       if (change) {
-        const scope = change.room ? label(data.rooms[change.room-1]) : "Directory";
+        const scope = change.room ? label(roomById(change.room)) : "Directory";
         if (document.activeElement === document.body) previousFocus.focus({ preventScroll:true });
-        if (passwordChange) notify(scope + (change.password === null ? " password removed." : " password saved."));
+        if (hostingChange) notify(change.enabled ? "Player hosting resumed." : "New player-hosted rooms paused.");
+        else if (passwordChange) notify(scope + (change.password === null ? " password removed." : " password saved."));
         else notify(scope + (change.paused ? " admissions paused." : data.paused
           ? " will reopen with the directory." : " admissions resumed."));
       }
@@ -136,8 +141,11 @@
   }
 
   function setEnabled(enabled) {
-    $("global").disabled = !enabled;
-    for (const row of rows.values()) row.action.disabled = row.password.disabled = !enabled;
+    $("global").disabled = $("hosting").disabled = !enabled;
+    for (const row of rows.values()) {
+      row.action.disabled = !enabled;
+      if (row.password) row.password.disabled = !enabled;
+    }
   }
 
   $("unlock").onsubmit = event => {
@@ -175,6 +183,16 @@
     $("confirm").showModal();
   }
   $("global").onclick = () => confirmChange(null);
+  $("hosting").onclick = () => {
+    const enabled = !state.guest_hosting.enabled;
+    pending = { instance: state.instance, revision: state.revision, enabled };
+    $("confirm-title").textContent = enabled ? "Allow player hosting?" : "Pause player hosting?";
+    $("confirm-message").textContent = enabled
+      ? "Anyone with the game can create a temporary room when admissions are open, up to the configured limit."
+      : "Stop issuing new rooms to players until you resume hosting or restart the directory. Existing rooms keep their admission settings.";
+    $("apply").textContent = enabled ? "Allow" : "Pause";
+    $("confirm").showModal();
+  };
 
   const passwordInput = $("password");
   function passwordFeedback(text, error = false) {
@@ -256,7 +274,7 @@
     const change = { ...pending, password: null };
     closeDialogs();
     pending = change;
-    const room = state.rooms[change.room - 1];
+    const room = roomById(change.room);
     $("confirm-title").textContent = "Remove password for " + label(room) + "?";
     $("confirm-message").textContent = room.mode === "pool"
       ? "Players will be able to create or join a room on this host without a password."
@@ -289,17 +307,42 @@
     }
   }
 
-  function roomRow(id) {
+  function renderHosting() {
+    const hosting = state.guest_hosting;
+    $("guest-hosting").hidden = $("guest-filter").hidden = !hosting?.limit;
+    if (!hosting?.limit) {
+      if ($("filter").value === "guest") $("filter").value = "all";
+      return;
+    }
+    const {enabled, active, limit, reserved} = hosting;
+    const status = $("hosting-status");
+    status.classList.toggle("hold", !enabled || state.paused);
+    status.replaceChildren(el("i"), !enabled ? "Paused" : state.paused ? "Admissions paused" : "Enabled");
+    $("hosting-count").textContent = fmt(active) + " of " + fmt(limit) + " temporary rooms active" +
+      (reserved ? " · " + fmt(reserved) + " held for reconnect" : "");
+    const button = $("hosting");
+    button.classList.toggle("resume", !enabled);
+    button.replaceChildren(icon(enabled ? "pause" : "play"), enabled ? "Pause new rooms" : "Allow new rooms");
+    button.setAttribute("aria-label", (enabled ? "Pause" : "Allow") + " new player-hosted rooms");
+  }
+
+  function roomRow({id, mode}) {
     const tr = el("tr");
     const cells = Array.from({ length: 7 }, () => tr.insertCell());
     const action = el("button", null, "action");
-    action.onclick = () => confirmChange(state.rooms[id - 1]);
+    action.onclick = () => confirmChange(roomById(id));
     cells[6].append(action);
-    const password = el("button", null, "password");
-    password.onclick = () => editPassword(state.rooms[id - 1]);
-    const failures = el("small");
-    failures.title = "Failed password attempts on this host";
-    cells[5].append(password, failures);
+    let password, failures;
+    if (mode === "guest") {
+      cells[5].textContent = "—";
+      cells[5].title = "Passwords are available only on configured hosts";
+    } else {
+      password = el("button", null, "password");
+      password.onclick = () => editPassword(roomById(id));
+      failures = el("small");
+      failures.title = "Failed password attempts on this host";
+      cells[5].append(password, failures);
+    }
     cells[5].hidden = !state.passwords_enabled;
     const detail = el("tr", null, "player-row");
     const cell = detail.insertCell();
@@ -335,14 +378,22 @@
     if (!state.passwords_enabled && $("filter").value === "protected") $("filter").value = "all";
     const query = $("search").value.trim().toLowerCase();
     const filter = $("filter").value;
+    const present = new Set(state.rooms.map(r => r.id));
+    for (const [id, row] of rows) {
+      if (present.has(id)) continue;
+      row.tr.remove();
+      row.detail.remove();
+      rows.delete(id);
+    }
     let visible = 0;
     for (const r of state.rooms) {
-      const row = rows.get(r.id) || roomRow(r.id);
+      const row = rows.get(r.id) || roomRow(r);
       const fields = [label(r), r.alias, r.host, r.port, r.mode].join(" ").toLowerCase();
       const show = fields.includes(query) && (filter === "all" ||
         (filter === "online" && r.online) || (filter === "offline" && !r.online) ||
         (filter === "paused" && (state.paused || r.paused)) ||
         (filter === "protected" && r.protected) ||
+        (filter === "guest" && r.mode === "guest") ||
         (filter === "reserved" && /^IMN\d$/.test(r.name)));
       row.tr.hidden = row.detail.hidden = !show;
       if (!show) continue;
@@ -362,9 +413,10 @@
             } catch { notify("Could not copy. Room code is " + r.name + "."); }
           };
         }
-        const kind = { pool: "On demand", named: "Named", random: "Random" }[r.mode];
+        const kind = { guest: "Temporary", pool: "On demand", named: "Named", random: "Random" }[r.mode];
         name.replaceChildren(code, el("small", r.alias ? "Alias " + r.alias : kind));
-        host.replaceChildren(r.host.includes(":") ? "[" + r.host + "]" : r.host, el("span", ":" + r.port));
+        if (r.mode === "guest") host.textContent = "Player";
+        else host.replaceChildren(r.host.includes(":") ? "[" + r.host + "]" : r.host, el("span", ":" + r.port));
       }
       const locked = state.paused || r.paused;
       const badge = el("span", null, "badge" + (!r.online ? " off" : locked ? " hold" : ""));
@@ -387,15 +439,16 @@
       } else { link.textContent = "—"; link.title = "Host disconnected"; }
       renderPlayers(row, r, total);
       issued.textContent = fmt(r.issued);
+      actionButton(row.action, r.paused, label(r));
+      row.action.title = "Controls this host only";
       const button = row.password;
+      if (!button) continue;
       button.classList.toggle("protected", r.protected);
       button.replaceChildren(icon(r.protected ? "lock" : "unlocked"), r.protected ? "Protected" : "Set password");
       button.title = (r.protected ? "Change or remove" : "Set") + " password for " + label(r);
       button.setAttribute("aria-label", (r.protected ? "Change" : "Set") + " password for " + label(r));
       row.failures.hidden = !r.failed_passwords;
       if (r.failed_passwords) row.failures.textContent = fmt(r.failed_passwords) + " failed";
-      actionButton(row.action, r.paused, label(r));
-      row.action.title = "Controls this host only";
     }
     $("count").textContent = visible === state.rooms.length ? visible : visible + " / " + state.rooms.length;
     $("no-rooms").hidden = !!visible;
@@ -498,6 +551,7 @@
       " host registrations   ·   " + fmt(t.refused_hosts) + " refused   ·   " + fmt(t.throttled) + " throttled" +
       (state.passwords_enabled ? "   ·   " + fmt(t.failed_passwords) + " failed password attempts" : "");
     renderPaths(online);
+    renderHosting();
     renderRooms();
     renderEvents();
     chart();

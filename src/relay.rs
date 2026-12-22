@@ -331,6 +331,13 @@ impl Relay {
         Some((a, b))
     }
 
+    pub fn cancel_room(&self, room: usize) {
+        let mut state = self.state.lock().unwrap();
+        let State { pairs, clients, .. } = &mut *state;
+        pairs.retain(|_, pair| pair.room != room);
+        clients.retain(|_, owner| pairs.contains_key(owner));
+    }
+
     pub fn cancel(&self, host_token: Token) {
         let mut state = self.state.lock().unwrap();
         if let Some(pair) = state.pairs.remove(&host_token) {

@@ -1,10 +1,12 @@
-//! One slot per operator-approved destination. The registration owns its
-//! listing, while an unfinished CREATE owns only a provisional random code.
+//! Dedicated hosts have configured destinations. Temporary player hosts use
+//! a separate bounded pool with no advertised address or static credentials.
+mod guests;
 mod monitor;
 pub mod passwords;
 use crate::config::{Key, Room, reserved};
 use crate::relay::Relay;
 use crate::wire::{Assistance, Error, Result, Ticket};
+use guests::Lease;
 use std::{
     cell::RefCell,
     collections::VecDeque,
@@ -65,6 +67,8 @@ struct Online {
 }
 
 struct Slot {
+    guest: bool,
+    lease: Option<Lease>,
     paused: bool,
     issued: u64,
     failed_passwords: u64,
@@ -74,6 +78,9 @@ struct Slot {
 }
 
 pub struct Registry {
+    guest_limit: usize,
+    guest_enabled: bool,
+    guest_attempts: crate::limit::Attempts<4>,
     pub relay: Option<Relay>,
     paused: bool,
     monitor: Option<monitor::Monitor>,
@@ -101,20 +108,31 @@ pub struct Route {
     password_revision: u64,
 }
 
+impl Slot {
+    fn new(room: Room, guest: bool) -> Self {
+        Self {
+            room,
+            guest,
+            lease: None,
+            live: None,
+            paused: false,
+            issued: 0,
+            failed_passwords: 0,
+            password_revision: 0,
+        }
+    }
+}
+
 impl Registry {
     pub fn new(rooms: Vec<Room>) -> Directory {
         let slots = rooms
             .into_iter()
-            .map(|room| Slot {
-                room,
-                live: None,
-                paused: false,
-                issued: 0,
-                failed_passwords: 0,
-                password_revision: 0,
-            })
+            .map(|room| Slot::new(room, false))
             .collect();
         Rc::new(RefCell::new(Self {
+            guest_limit: 0,
+            guest_enabled: false,
+            guest_attempts: Default::default(),
             relay: None,
             slots,
             paused: false,
@@ -144,7 +162,8 @@ impl Registry {
     fn available(&self, code: &str) -> bool {
         !reserved(code)
             && !self.slots.iter().any(|slot| {
-                slot.room.name.as_deref() == Some(code)
+                slot.lease.as_ref().is_some_and(|lease| lease.code == code)
+                    || slot.room.name.as_deref() == Some(code)
                     || slot.room.alias.as_deref() == Some(code)
                     || slot.live.as_ref().and_then(|l| l.code.as_deref()) == Some(code)
             })
@@ -179,7 +198,7 @@ impl Registry {
         let mut reg = dir.borrow_mut();
         let mut matched = None;
         for (i, slot) in reg.slots.iter().enumerate() {
-            if bool::from(slot.room.key.ct_eq(key)) {
+            if !slot.guest && bool::from(slot.room.key.ct_eq(key)) {
                 matched = Some(i);
             }
         }
@@ -193,9 +212,23 @@ impl Registry {
         } else {
             Some(reg.allocate()?)
         };
-        let listed = reg.slots[index].room.alias.clone().or_else(|| code.clone());
+        Ok(reg.online(dir, index, protocol, code))
+    }
+
+    fn online(
+        &mut self,
+        dir: &Directory,
+        index: usize,
+        protocol: u32,
+        code: Option<String>,
+    ) -> Registration {
+        let listed = self.slots[index]
+            .room
+            .alias
+            .clone()
+            .or_else(|| code.clone());
         let (channel, commands) = mpsc::channel(crate::CONNECTIONS);
-        reg.slots[index].live = Some(Online {
+        self.slots[index].live = Some(Online {
             endpoint: None,
             since: Instant::now(),
             heartbeat: Instant::now(),
@@ -207,13 +240,13 @@ impl Registry {
             code,
             creating: false,
         });
-        reg.registered(index);
-        Ok(Registration {
+        self.registered(index);
+        Registration {
             dir: dir.clone(),
             index,
             listed,
             commands,
-        })
+        }
     }
 
     #[cfg(test)]
@@ -282,6 +315,13 @@ impl Registry {
             .ok_or(Error::NotFound)?
             .channel
             .clone();
+        // Player hosts have no fixed endpoint to dial. Even an ordinary
+        // FIND must obtain a verified peer path or use the relay.
+        let mode = if reg.slots[index].guest {
+            mode.max(2)
+        } else {
+            mode
+        };
         Ok(Route {
             mode,
             assistance: None,
@@ -323,6 +363,10 @@ impl Registration {
 
     pub fn quit(&self) {
         let mut reg = self.dir.borrow_mut();
+        if let Some(lease) = &mut reg.slots[self.index].lease {
+            lease.quitting = true;
+            return;
+        }
         let room = &mut reg.slots[self.index].room;
         if let Some(path) = &room.lease
             && room.name.is_some()
@@ -345,6 +389,10 @@ impl Drop for Registration {
         reg.disconnected(self.index);
         let slot = &mut reg.slots[self.index];
         let old = slot.live.take();
+        if slot.guest {
+            reg.disconnect_guest(self.index);
+            return;
+        }
         if slot.room.name.is_none()
             && let Some(code) = old.and_then(|l| l.code)
         {
@@ -426,6 +474,12 @@ impl Route {
             .as_mut()
             .filter(|l| l.channel.same_channel(&self.channel))
             .ok_or(Error::NotFound)?;
+        if let Some(lease) = &slot.lease {
+            if self.assistance.is_none() {
+                return Err(Error::Unavailable);
+            }
+            return Ok(crate::wire::guest_destination(&ticket, &lease.fingerprint));
+        }
         let created = if self.creating {
             let code = live.code.as_ref().ok_or(Error::Busy)?;
             let announce = self.channel.try_reserve().map_err(|_| Error::Busy)?;

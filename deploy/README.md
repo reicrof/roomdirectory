@@ -45,12 +45,25 @@ one IPv4 socket and one router rule. The installer leaves relay disabled.
 If you already use `relay_port = 42006`, you can keep that setting and
 the extra UDP 42006 rule on the router and firewall.
 
+To let anyone with a compatible client host a match, add `guest_rooms = 4`
+next to `relay_port`. Choose 1–16 simultaneous rooms. Zero is the default
+and disables public hosting. The **Player hosting** switch in the dashboard
+pauses new rooms until resumed or restarted. Current matches can continue.
+Each IP can hold two rooms and make four new requests per ten seconds.
+Anyone with the four letters can join, so budget for relay traffic.
+
 ```sh
 sudo -u room-directory /usr/local/bin/room-directory --check /etc/room-directory/directory.toml &&
   sudo systemctl restart room-directory
 ```
 
-Keep the admin port private. Add `--route auto` to both the Linux server
+For player-hosted rooms, launch the updated game with
+`--directory YOUR_HOSTNAME --ca directory.pem` and choose **Host Game**.
+Share the four letters with friends using the same launch options.
+They can enter the code and press **Enter**. No game server key or
+router change is needed on their end. Rooms expire after 24 hours.
+
+Keep the admin port private. For configured servers, add `--route auto` to both the Linux server
 and each new player. Use `--route relay` on a player to test forwarding.
 Check **Player ping** in the dashboard to see the route used.
 
@@ -60,7 +73,7 @@ port forwards for direct play and older clients. The Pi skips punching
 if it sees a private address for either side, so a failed direct attempt
 uses the relay.
 
-The room's advertised hostname must always match its game certificate.
+A configured server's advertised hostname must match its game certificate.
 A relay restart disconnects relayed players and requires a fresh join.
 
 ## Planned Pi firewall

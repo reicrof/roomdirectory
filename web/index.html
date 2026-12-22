@@ -85,11 +85,18 @@
         <p class="footnote">Successful joins since directory startup exclude resumed sessions.</p>
       </section>
       <section class="card rooms">
+        <div class="section-head" id="guest-hosting" hidden>
+          <div>
+            <h2>Player hosting <span id="hosting-status" class="badge"></span></h2>
+            <p id="hosting-count"></p>
+          </div>
+          <button id="hosting"></button>
+        </div>
         <div class="section-head">
           <h2>Rooms <span id="count"></span></h2>
           <div class="tools">
             <label class="search"><svg><use href="#look"/></svg><input id="search" type="search" placeholder="Find room or host" aria-label="Find room or host"></label>
-            <select id="filter" aria-label="Filter rooms"><option value="all">All rooms</option><option value="online">Online</option><option value="offline">Offline</option><option value="paused">Paused</option><option value="protected" id="protected-filter">Protected</option><option value="reserved">IMN codes</option></select>
+            <select id="filter" aria-label="Filter rooms"><option value="all">All rooms</option><option value="online">Online</option><option value="offline">Offline</option><option value="paused">Paused</option><option value="protected" id="protected-filter">Protected</option><option value="guest" id="guest-filter" hidden>Player hosts</option><option value="reserved">IMN codes</option></select>
           </div>
         </div>
         <div class="table-wrap">

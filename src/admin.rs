@@ -80,6 +80,14 @@ struct Admission {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct Hosting {
+    instance: String,
+    revision: u64,
+    enabled: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Password {
     instance: String,
     revision: u64,
@@ -243,6 +251,16 @@ async fn handle(panel: Rc<Panel>, req: Request<Incoming>) -> Result<Reply, Statu
                 return Err(StatusCode::CONFLICT);
             }
         }
+        (&Method::POST, "/api/hosting") => {
+            let change: Hosting = read_change(req).await?;
+            if !panel.dir.borrow_mut().set_guest_hosting(
+                &change.instance,
+                change.revision,
+                change.enabled,
+            ) {
+                return Err(StatusCode::CONFLICT);
+            }
+        }
         _ => return Err(StatusCode::NOT_FOUND),
     }
     let json = serde_json::to_vec(&panel.dir.borrow().snapshot())
@@ -374,5 +392,18 @@ mod tests {
         assert!(parse(r#","room":null,"room":1"#).is_none());
         assert!(parse(r#","room":null,"unknown":0"#).is_none());
         assert!(parse_change::<Admission>(br#"["i",1,null,true]"#).is_none());
+    }
+
+    #[test]
+    fn hosting_requires_an_explicit_switch_and_cannot_raise_the_limit() {
+        let parse = |fields: &str| {
+            let json = format!(r#"{{"instance":"i","revision":1{fields}}}"#);
+            parse_change::<Hosting>(json.as_bytes())
+        };
+        assert!(parse(r#","enabled":true"#).unwrap().enabled);
+        assert!(!parse(r#","enabled":false"#).unwrap().enabled);
+        assert!(parse("").is_none());
+        assert!(parse(r#","enabled":1"#).is_none());
+        assert!(parse(r#","enabled":true,"limit":128"#).is_none());
     }
 }

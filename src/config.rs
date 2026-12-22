@@ -19,6 +19,9 @@ struct File {
     relay_port: Option<u16>,
     certificate: PathBuf,
     private_key: PathBuf,
+    #[serde(default)]
+    guest_rooms: usize,
+    #[serde(default)]
     rooms: Vec<Entry>,
     admin: Option<AdminEntry>,
     password_dir: Option<PathBuf>,
@@ -56,6 +59,7 @@ pub struct Config {
     pub listen: SocketAddr,
     pub certificate: PathBuf,
     pub private_key: PathBuf,
+    pub guest_rooms: usize,
     pub rooms: Vec<Room>,
 }
 
@@ -151,8 +155,14 @@ impl Config {
             );
         }
         ensure!(
-            (1..=MAX_ROOMS).contains(&file.rooms.len()),
-            "configure 1 to {MAX_ROOMS} rooms"
+            file.rooms.len() <= MAX_ROOMS
+                && file.guest_rooms <= MAX_ROOMS
+                && (!file.rooms.is_empty() || file.guest_rooms != 0),
+            "configure at least one room, up to {MAX_ROOMS} dedicated and {MAX_ROOMS} guest_rooms"
+        );
+        ensure!(
+            file.guest_rooms == 0 || file.relay_port.is_some(),
+            "guest_rooms requires relay_port for peer discovery and fallback"
         );
         let base = path.parent().unwrap_or(Path::new("."));
         let mut names = HashSet::new();
@@ -259,6 +269,7 @@ impl Config {
         Ok(Self {
             listen: file.listen,
             relay_port: file.relay_port,
+            guest_rooms: file.guest_rooms,
             admin,
             password_dir: file.password_dir.map(|p| base.join(p)),
             certificate: base.join(file.certificate),

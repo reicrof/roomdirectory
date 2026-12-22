@@ -2,8 +2,9 @@
 
 A small, standalone Rust directory for the Fieldwork v2 room protocol. The Pi
 stays online while the game servers can come and go. Friends use a room name
-or code to obtain an address and a single-use ticket. The dedicated server
-runs the game. With [assisted routing](#optional-udp-hole-punching-and-relay)
+or code to obtain a single-use ticket. A dedicated server or
+[player host](#player-hosted-rooms) runs the game.
+With [assisted routing](#optional-udp-hole-punching-and-relay)
 enabled, the Pi can help open a direct path or forward encrypted game packets.
 
 **IMN0 through IMN9 are permanently reserved for the operator.** Names ignore
@@ -26,6 +27,47 @@ See the [NETGEAR settings](deploy/README.md#one-time-router-setup),
 [Linux game server instructions](deploy/README.md#connect-a-linux-game-host).
 This setup uses UDP 42001 on the Pi, IMN0 on Linux UDP 42002, and three
 optional waiting slots on Linux UDP 42003–42005.
+
+## Player-hosted rooms
+
+To enable **Host Game**, edit the top-level settings in the directory TOML
+before any tables, then restart. Keep the existing TLS settings. This
+example shares the IPv4 discovery port on the Pi.
+
+```toml
+listen = "0.0.0.0:42001"
+relay_port = 42001
+guest_rooms = 4
+```
+
+Set `guest_rooms` to 1–16 or leave it at zero to disable hosting.
+It requires [IPv4 relay](#optional-udp-hole-punching-and-relay).
+You can omit `[[rooms]]` entirely when hosting is enabled.
+
+Everyone runs an updated Crosswind client with the same directory.
+
+```sh
+./arena --directory rooms.example.com --ca roots.pem
+```
+
+One player clicks **Host Game** or presses **Tab** and shares the four letters.
+Friends type the code and press **Enter**. Use `--host` to skip the menu or
+`--host --server` to dedicate the machine to the match. The host needs no
+registration key, public game port or certificate file of its own. Clients
+check the host's temporary certificate against the fingerprint supplied by
+the directory and use hole punching with relay fallback.
+
+- **Any compatible client can request a room.** There is no game ownership
+  check. Anyone with the code can join. Passwords apply only to configured
+  rooms. Public hosting can consume the Pi's relay bandwidth.
+- Each source IPv4 address can hold two rooms and make four new hosting
+  attempts per ten seconds. Friends behind one router share these limits.
+- Temporary rooms expire after 24 hours. Quitting ends the match. After a
+  lost control connection the directory holds the code for 30 seconds for
+  that same host session. A directory restart clears temporary assignments.
+- **Player hosting** in the dashboard pauses new hosts until resumed or
+  the service restarts. Existing rooms still accept joins and reconnects.
+  Use the room's admission control to pause new joins separately.
 
 ## Try a named room
 
@@ -91,10 +133,11 @@ Forward UDP 42001 to that same port on the Pi. Existing deployments with
 `relay_port = 42006` can keep both UDP ports. Omit `relay_port` for direct
 connections only. See the [Pi instructions](deploy/README.md#optional-udp-hole-punching-and-relay).
 
-Rebuild the game host and player. Add `--route auto` to **both** commands
-above. The same option works with `--create` and a waiting server. Clients
-that omit the option still dial the advertised address directly. Assisted
-joins require an opted-in host.
+For configured servers, rebuild the host and player and add `--route auto`
+to **both** commands above. The same option works with `--create` and a
+waiting server. Clients that omit it dial the advertised address directly.
+Player-hosted rooms have no advertised address and start at step 2 even
+with the default join options.
 
 1. **Direct QUIC**. The client probes the advertised game port for 350 ms.
 2. **UDP hole punch**. Both game sockets prove their observed address to the
@@ -106,8 +149,8 @@ joins require an opted-in host.
    this route uses the Pi's bandwidth for the duration of the game.
 
 An initial QUIC timeout after a successful probe can also advance to the
-next route. The player verifies the game certificate against the configured
-room hostname on every route. Use `--route punch` on a player to skip the
+next route. Players verify configured servers against the room hostname
+on every route. Use `--route punch` on a player to skip the
 advertised endpoint or `--route relay` to require the relay. Each Fieldwork
 session keeps one UDP socket for discovery, probes, play and reconnects.
 Each side must use the same source IPv4 address for discovery and relay binding.
@@ -129,10 +172,11 @@ early. Each relayed datagram adds 20 bytes.
 
 ## Other room types
 
-Configure up to 16 hosts. All entries require a unique advertised host/port
-pair and a distinct private key file containing the 64 hexadecimal characters
-from `openssl rand -hex 32`. Keep both registration and TLS private keys at
-mode 0600. The service accepts one registration per key at a time.
+Configure up to 16 dedicated hosts in addition to any player-hosted rooms.
+Each entry requires a unique advertised host/port pair and a distinct private
+key file containing 64 hexadecimal characters from `openssl rand -hex 32`.
+Keep both registration and TLS private keys at mode 0600.
+The service accepts one registration per key at a time.
 
 - A **named** host gets its configured name each time it registers. Names
   contain only ASCII letters and digits. Names and aliases must be unique
@@ -145,7 +189,7 @@ mode 0600. The service accepts one registration per key at a time.
   slot in advance. A create request selects a waiting host with the same
   game protocol. The first accepted request assigns it a random code. When
   no waiting host is free, the client gets "Service busy". With no pool
-  configured, creation is disabled.
+  configured, `--create` is disabled. Player hosting uses its own slots.
 
 ```toml
 [[rooms]]
@@ -169,12 +213,13 @@ restart both. Never clear a lease while the match is live.
 ## Protocol and limits
 
 Fieldwork uses QUIC over UDP with TLS 1.3 and ALPN `fieldwork/2`. The first
-bidirectional stream carries length-prefixed control messages. A server
-registers with its game protocol ID and secret. A lookup only matches the
-same protocol. The directory generates a fresh 32-byte ticket, forwards it
-to that host and waits for confirmation before giving the client its
-destination. The game server checks ticket expiry, single use, capacity
-and locks. The directory accepts neither executable paths nor connection
+bidirectional stream carries length-prefixed control messages. A configured
+server registers with its game protocol ID and secret. A player host sends
+its protocol ID, certificate fingerprint and a private resume token.
+A lookup only matches the same protocol. The directory generates a fresh
+32-byte ticket, forwards it to the host and waits for confirmation before
+giving the client its destination. The game server checks ticket expiry,
+single use, capacity and locks. The directory accepts neither executable paths nor connection
 destinations over the wire.
 
 The service uses one Tokio event loop, limits concurrent control sessions
@@ -216,7 +261,8 @@ shows the configured reserved names. Unassigned names remain reserved.
 The live count includes only confirmed game connections. A dropped client
 leaves the live count while its seat is reserved. Resuming restores that
 count without adding a join. A fresh join counts again. Issuing a ticket
-alone never adds a client. Each room shows its current count under Status.
+alone never adds a client. A playing host's local seat has no network
+connection and is excluded. Each room shows its current count under Status.
 
 Counts come from registered hosts. The dashboard shows how many online
 hosts report them. Older hosts can still register and issue tickets. They
@@ -261,10 +307,11 @@ restart. Without this setting all rooms are open and the controls are hidden.
 With it the directory refuses to start if the private store is missing or
 invalid. Turning off the admin listener alone keeps all locks in effect.
 
-Use **Set password** or **Protected** in the room table to generate, replace
-or remove a password, even while the host is offline. Enter 8–128 UTF-8
-bytes, with no control characters. Case and spaces matter. Avoid reusing
-credentials. The panel rejects the current admin token and host keys.
+For a configured host, use **Set password** or **Protected** in the room
+table to generate, replace or remove a password, even while the host is
+offline. Enter 8–128 UTF-8 bytes, with no control characters. Case and spaces
+matter. Avoid reusing credentials. The panel rejects the current admin
+token and host keys.
 Copy generated passwords before saving. Only salted Argon2id hashes persist.
 The dashboard shows protections and failed attempts, never passwords or hashes.
 
@@ -327,6 +374,9 @@ to build both executables outside your existing checkout.
 
 ```sh
 cargo test --locked -- --include-ignored
+python3 -B tests/hosting.py target/release/room-directory /path/to/arena
+python3 -B tests/hosting.py target/release/room-directory /path/to/arena --outage
+python3 -B tests/hosting.py target/release/room-directory /path/to/arena --full
 # Linux. Test a partial path failure, relay blackout and 16 players.
 python3 -B tests/routes.py target/release/room-directory /path/to/arena --shared-port --outage --full
 # Check compatibility with separate discovery and relay ports.

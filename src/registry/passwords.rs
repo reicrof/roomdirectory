@@ -121,6 +121,9 @@ impl Registry {
     }
 
     pub(super) fn protected(&self, index: usize) -> bool {
+        if self.slots[index].guest {
+            return false;
+        }
         self.passwords
             .as_ref()
             .is_some_and(|s| s.hashes.contains_key(&identity(&self.slots[index].room)))
@@ -144,6 +147,9 @@ impl Registry {
         let (id, path, mut hashes, permit) = {
             let reg = dir.borrow();
             let slot = reg.slots.get(index).ok_or(ChangeError::Invalid)?;
+            if slot.guest {
+                return Err(ChangeError::Invalid);
+            }
             let store = reg.passwords.as_ref().ok_or(ChangeError::Conflict)?;
             if password.as_ref().is_some_and(|p| {
                 reg.slots

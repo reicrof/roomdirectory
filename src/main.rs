@@ -148,6 +148,35 @@ async fn host(
     }
 }
 
+fn peer_ip(conn: &Connection, dir: &Directory) -> wire::Result<std::net::Ipv4Addr> {
+    match conn.remote_address().ip() {
+        std::net::IpAddr::V4(ip) if dir.borrow().relay.is_some() => Ok(ip),
+        _ => Err(Error::Unavailable),
+    }
+}
+
+async fn serve_host(
+    conn: &Connection,
+    mut reg: Registration,
+    tx: SendStream,
+    rx: RecvStream,
+) -> wire::Result<()> {
+    let deadline = reg.guest_deadline();
+    let serving = host(conn, &mut reg, tx, rx);
+    let result = if let Some(deadline) = deadline {
+        tokio::time::timeout_at(deadline.into(), serving)
+            .await
+            .unwrap_or(Err(Error::HostExpired))
+    } else {
+        serving.await
+    };
+    if matches!(conn.close_reason(), Some(quinn::ConnectionError::ApplicationClosed(reason)) if reason.error_code == 100u32.into())
+    {
+        reg.quit();
+    }
+    result
+}
+
 async fn session(conn: &Connection, dir: Directory) -> wire::Result<()> {
     let first = async {
         let (tx, mut rx) = conn.accept_bi().await.map_err(|_| Error::Expired)?;
@@ -158,33 +187,31 @@ async fn session(conn: &Connection, dir: Directory) -> wire::Result<()> {
         .await
         .map_err(|_| Error::Expired)??;
     let (name, mode) = match op {
-        Request::Register(key, assisted) => {
-            let endpoint = if assisted {
-                let std::net::IpAddr::V4(ip) = conn.remote_address().ip() else {
-                    return Err(Error::Unavailable);
-                };
-                if dir.borrow().relay.is_none() {
-                    return Err(Error::Unavailable);
-                }
-                Some(ip)
-            } else {
-                None
-            };
-            let mut reg = Registry::register(&dir, protocol, &key)
-                .inspect_err(|_| dir.borrow_mut().refused_host())?;
-            reg.set_endpoint(endpoint);
-            let result = host(conn, &mut reg, tx, rx).await;
-            if matches!(conn.close_reason(), Some(quinn::ConnectionError::ApplicationClosed(reason)) if reason.error_code == 100u32.into())
-            {
-                reg.quit();
-            }
-            return result;
-        }
         Request::Find(name) => (Some(name), 0),
         Request::Create => (None, 0),
         Request::Assisted(name, mode) => (name, mode),
+        Request::Register(key, assisted) => {
+            let endpoint = if assisted {
+                Some(peer_ip(conn, &dir)?)
+            } else {
+                None
+            };
+            let reg = Registry::register(&dir, protocol, &key)
+                .inspect_err(|_| dir.borrow_mut().refused_host())?;
+            reg.set_endpoint(endpoint);
+            return serve_host(conn, reg, tx, rx).await;
+        }
+        Request::Host(fingerprint, resume) => {
+            if dir.borrow().relay.is_none() {
+                return Err(Error::HostingDisabled);
+            }
+            let ip = peer_ip(conn, &dir)?;
+            let reg = Registry::register_guest(&dir, protocol, ip.into(), fingerprint, resume)
+                .inspect_err(|_| dir.borrow_mut().refused_host())?;
+            reg.set_endpoint(Some(ip));
+            return serve_host(conn, reg, tx, rx).await;
+        }
     };
-    let create = name.is_none();
     let mut route =
         Registry::route_for(&dir, protocol, name.as_deref(), mode).inspect_err(|&e| {
             dir.borrow_mut().rejected(name.as_deref(), e);
@@ -214,7 +241,8 @@ async fn session(conn: &Connection, dir: Directory) -> wire::Result<()> {
         _ = conn.closed() => Err(Error::Expired),
         sent = admit => sent,
     };
-    dir.borrow_mut().admission(Some(index), create, result);
+    dir.borrow_mut()
+        .admission_for(index, name.as_deref(), result);
     result?;
     // Closing QUIC immediately can discard RESULT before the peer has read it.
     // The native client closes discovery as soon as it starts dialing the game.
@@ -225,6 +253,7 @@ async fn session(conn: &Connection, dir: Directory) -> wire::Result<()> {
 async fn serve(endpoint: Endpoint, dir: Directory) -> Result<()> {
     let mut attempts = limit::Attempts::<32>::default();
     let mut jobs = JoinSet::new();
+    let mut reap = tokio::time::interval(Duration::from_secs(1));
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
     println!("DIRECTORY READY {}", endpoint.local_addr()?);
@@ -233,6 +262,7 @@ async fn serve(endpoint: Endpoint, dir: Directory) -> Result<()> {
         tokio::select! {
             _ = term.recv() => break,
             _ = interrupt.recv() => break,
+            _ = reap.tick() => dir.borrow_mut().expire_guests(std::time::Instant::now()),
             Some(done) = jobs.join_next(), if !jobs.is_empty() => { done?; },
             Some(incoming) = endpoint.accept() => {
                 if !incoming.remote_address_validated() {
@@ -280,6 +310,7 @@ async fn main() -> Result<()> {
     let config = Config::load(Path::new(path))?;
     let server = transport(&config)?;
     let dir = Registry::new(config.rooms);
+    dir.borrow_mut().enable_guests(config.guest_rooms);
     if let Some(path) = config.password_dir {
         dir.borrow_mut().enable_passwords(&path)?;
     }

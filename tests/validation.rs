@@ -185,3 +185,11 @@ fn relay_port_is_unprivileged_and_may_share_discovery() {
         );
     }
 }
+
+#[test]
+fn guest_capacity_requires_an_ipv4_relay_and_has_a_hard_cap() {
+    let f = Fixture::new("guest");
+    f.reject("guest_rooms=1\n", "requires relay_port");
+    f.reject("guest_rooms=17\nrelay_port=42001\n", "up to 16");
+    f.reject("guest_rooms=0\n", "at least one room");
+}
