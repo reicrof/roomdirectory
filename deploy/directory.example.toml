@@ -1,30 +1,17 @@
-# Start on loopback only. Set the Pi's interface address for remote access.
+# Listen locally for development. Use 0.0.0.0 on a public directory.
 listen = "127.0.0.1:42001"
-# Uncomment to share the discovery socket for IPv4 hole punching and relay.
-# relay_port = 42001
-# Only with relay_port. All rooms share 16-32768 KiB/s of forwarding capacity.
-# relay_kib_s = 32768
-# With relay_port, any compatible client can host code-only rooms (1-16, default 0).
-# guest_rooms = 4
-# Only with guest_rooms above zero. Seconds without a remote player (5-86400).
-# guest_idle_s = 600
-# Relative paths resolve beside this file.
+# Active and reconnecting matches together. No rooms exist at startup.
+room_limit = 8
 certificate = "directory.pem"
 private_key = "directory.key"
 
-# Optional player passwords. Initialize room-passwords.json once (see README).
-# Keep this setting even if you turn off the dashboard.
-# password_dir = "/var/lib/room-directory/passwords"
+# Optional limits. UDP rendezvous and relay share the discovery socket by default.
+# relay_port = 42006
+# relay_kib_s = 32768
+# idle_s = 600
 
-# Optional dashboard. See README.md for token setup and the SSH tunnel.
+# Optional local dashboard, also used by room-directory status.
 # [admin]
 # listen = "127.0.0.1:42080"
 # token_file = "admin.secret"
-
-[[rooms]]
-name = "imn0"
-alias = "PINE" # The same room for clients that accept only four letters or four digits.
-# Replace this with the game server's address and UDP port as seen by players.
-host = "game.example.com"
-port = 42000
-key_file = "imn0.secret" # A separate registration key for this server, mode 0600.
+# code_mode_file = "/var/lib/room-directory/code-mode"

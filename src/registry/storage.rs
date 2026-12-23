@@ -43,11 +43,6 @@ impl Stage {
     }
 
     // Publication and the matching registry mutation must not yield.
-    pub(super) fn create(self) -> io::Result<fs::File> {
-        fs::hard_link(&self.tmp.0, &self.path)?;
-        Ok(self.parent)
-    }
-
     pub(super) fn replace(self) -> io::Result<fs::File> {
         fs::rename(&self.tmp.0, &self.path)?;
         Ok(self.parent)
@@ -76,7 +71,7 @@ fn failed_write_leaves_no_partial_assignment_or_staging_file() {
     use std::io::Write;
     let folder = std::env::temp_dir().join(format!("staging-{:x}", getrandom::u64().unwrap()));
     fs::create_dir(&folder).unwrap();
-    let path = folder.join("game.lease");
+    let path = folder.join("code-mode");
     let failed = Stage::write(&path, |file| {
         file.write_all(b"BI")?;
         assert!(!path.exists());
@@ -88,7 +83,7 @@ fn failed_write_leaves_no_partial_assignment_or_staging_file() {
     assert_eq!(fs::read_dir(&folder).unwrap().count(), 0);
     let pending = Stage::write(&path, |file| file.write_all(b"BIRD")).unwrap();
     assert!(!path.exists());
-    pending.create().unwrap().sync_all().unwrap();
+    pending.replace().unwrap().sync_all().unwrap();
     assert_eq!(fs::read(&path).unwrap(), b"BIRD");
     fs::remove_file(path).unwrap();
     fs::remove_dir(folder).unwrap();

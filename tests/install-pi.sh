@@ -10,7 +10,7 @@ mkdir -p "$root"/{run/systemd/system,etc/systemd/system,package}
 cp "${1:-target/release/room-directory}" "$root/package/room-directory"
 cp deploy/room-directory.service "$root/package/"
 # Substitute OS integration only in this test copy. Use real key generation,
-# file installation, configuration parsing, TLS and password-store validation.
+# file installation, configuration parsing, TLS and dynamic room configuration.
 # shellcheck disable=SC2016  # Match the literal shell variable in the test copy.
 sed -e 's/(( EUID == 0 ))/(( EUID != 0 ))/' \
     -e "s| /run/| $root/run/|g; s|>/run/|>$root/run/|g" \
@@ -49,35 +49,40 @@ host=games.example.org
 setup "$host" || { cat log >&2; exit 1; }
 conf=etc/room-directory
 state=var/lib/room-directory
-store=$state/passwords/room-passwords.json
 grep -q 'enable room-directory.service' operations
 grep -q 'restart room-directory.service' operations
 grep -q '127.0.0.1:42080' "$conf/directory.toml"
 grep -q '0.0.0.0:42001' "$conf/directory.toml"
-[[ $(grep -c "host = \"$host\"" "$conf/directory.toml") == 4 ]]
-[[ $(grep -c 'on_demand = true' "$conf/directory.toml") == 3 ]]
-[[ $(stat -c %a "$state/passwords") == 700 && $(stat -c %a "$store") == 600 ]]
-[[ $(stat -c %a "$conf/directory.key") == 600 && $(cat "$conf"/*.secret | sort -u | wc -l) == 5 ]]
+grep -q '^code_mode_file = ' "$conf/directory.toml"
+grep -q '^room_limit = 8$' "$conf/directory.toml"
+if grep -Eq '^(name|alias|guest_rooms|key_file|password_dir) =|\[\[rooms\]\]' "$conf/directory.toml"; then exit 1; fi
+[[ $(stat -c %a "$state") == 700 && $(stat -c %a "$conf/directory.key") == 600 ]]
+[[ $(find "$conf" -name '*.secret' | wc -l) == 1 && -f "$conf/admin.secret" ]]
 for key in "$conf"/*.secret; do
     [[ $(stat -c %a "$key") == 600 ]]
     grep -Fq -f "$key" log && exit 1
 done
 cmp "$conf/directory.pem" usr/local/share/room-directory/directory.pem
 echo '# keep operator settings' >> "$conf/directory.toml"
-echo -n BIRD > "$state/pool1.lease"
-echo ' { } ' > "$store"
-sha256sum "$conf"/* "$store" "$state/pool1.lease" > retained
+echo imn > "$state/code-mode"
+sed -i 's/^room_limit = 8$/room_limit = 11/' "$conf/directory.toml"
+sha256sum "$conf"/* "$state/code-mode" > retained
 setup GAMES.EXAMPLE.ORG
 sha256sum --quiet --check retained
 [[ $(grep -c '^restart ' operations) == 1 ]]
 reject other.example.org
-mv "$store" backup
+mv "$conf/admin.secret" backup
 reject "$host"
-[[ ! -e $store ]]
-mv backup "$store"
+[[ ! -e $conf/admin.secret ]]
+mv backup "$conf/admin.secret"
+cp "$conf/directory.toml" old-config
+echo '[[rooms]]' >> "$conf/directory.toml"
+reject "$host"
+grep -q "migration guide" log
+mv old-config "$conf/directory.toml"
 cp package/room-directory old-binary
 printf '#!/bin/sh\nexit 1\n' > package/room-directory
 reject "$host"
 cmp old-binary usr/local/bin/room-directory
 sha256sum --quiet --check retained
-echo 'PASS  Pi preflight, TLS, four slots, private credentials, stable rerun, failed upgrade and missing store'
+echo 'PASS  Pi preflight, TLS, no static rooms, configurable limit, stable rerun and failed upgrade'

@@ -80,10 +80,9 @@ struct Terminate {
 struct Limits {
     instance: String,
     revision: u64,
-    #[serde(deserialize_with = "Option::deserialize")]
-    relay_kib_s: Option<u32>,
-    #[serde(deserialize_with = "Option::deserialize")]
-    guest_idle_s: Option<u32>,
+    room_limit: usize,
+    relay_kib_s: u32,
+    idle_s: u32,
 }
 
 #[derive(Deserialize)]
@@ -103,6 +102,14 @@ struct Hosting {
     instance: String,
     revision: u64,
     enabled: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Codes {
+    instance: String,
+    revision: u64,
+    random_codes: bool,
 }
 
 #[derive(Deserialize)]
@@ -255,7 +262,7 @@ async fn handle(panel: Rc<Panel>, req: Request<Incoming>) -> Result<Reply, Statu
             .map_err(|e| match e {
                 ChangeError::Invalid => StatusCode::BAD_REQUEST,
                 ChangeError::Busy => StatusCode::SERVICE_UNAVAILABLE,
-                ChangeError::Storage => StatusCode::INTERNAL_SERVER_ERROR,
+                ChangeError::Hash => StatusCode::INTERNAL_SERVER_ERROR,
                 ChangeError::Conflict => StatusCode::CONFLICT,
             })?;
         }
@@ -265,7 +272,7 @@ async fn handle(panel: Rc<Panel>, req: Request<Incoming>) -> Result<Reply, Statu
             if !reg.current(&change.instance, change.revision) {
                 return Err(StatusCode::CONFLICT);
             }
-            if !reg.set_limits(change.relay_kib_s, change.guest_idle_s) {
+            if !reg.set_limits(change.room_limit, change.relay_kib_s, change.idle_s) {
                 return Err(StatusCode::BAD_REQUEST);
             }
         }
@@ -290,9 +297,26 @@ async fn handle(panel: Rc<Panel>, req: Request<Incoming>) -> Result<Reply, Statu
                 return Err(StatusCode::CONFLICT);
             }
         }
+        (&Method::POST, "/api/codes") => {
+            let change: Codes = read_change(req).await?;
+            let applied = crate::registry::Registry::set_code_mode(
+                &panel.dir,
+                &change.instance,
+                change.revision,
+                change.random_codes,
+            )
+            .await
+            .map_err(|e| {
+                eprintln!("Cannot save room code mode ({e})");
+                StatusCode::INTERNAL_SERVER_ERROR
+            })?;
+            if !applied {
+                return Err(StatusCode::CONFLICT);
+            }
+        }
         (&Method::POST, "/api/hosting") => {
             let change: Hosting = read_change(req).await?;
-            if !panel.dir.borrow_mut().set_guest_hosting(
+            if !panel.dir.borrow_mut().set_hosting(
                 &change.instance,
                 change.revision,
                 change.enabled,

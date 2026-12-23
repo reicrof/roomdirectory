@@ -39,8 +39,11 @@ if [[ -e $conf ]]; then
     [[ -f $conf/router-hostname && $(<"$conf/router-hostname") == "$host" ]] ||
         fail "Existing installation or different hostname. Preserve $conf and follow the manual upgrade guide."
     fresh=false
-    [[ -f $conf/directory.toml && -f $state/passwords/room-passwords.json ]] ||
-        fail "Missing configuration or password store. Restore the original files from backup."
+    [[ -f $conf/directory.toml && -f $conf/admin.secret ]] ||
+        fail "Missing configuration or admin token. Restore the original files from backup."
+    if grep -Eq '^[[:space:]]*(\[\[rooms\]\]|guest_rooms[[:space:]]*=|password_dir[[:space:]]*=)' "$conf/directory.toml"; then
+        fail "Old room configuration. Follow the migration guide before upgrading. Your running service is unchanged."
+    fi
 elif [[ -e $binary || -e $unit || -e $state ]]; then
     fail "Existing installation without a managed configuration. Check $conf and $state before proceeding."
 fi
@@ -79,53 +82,27 @@ if $fresh; then
         -addext "subjectAltName=DNS:$host" -addext 'basicConstraints=critical,CA:FALSE' \
         -addext 'extendedKeyUsage=serverAuth' \
         -keyout "$stage/directory.key" -out "$stage/directory.pem"
-    for name in admin imn0 pool1 pool2 pool3; do
-        openssl rand -hex 32 > "$stage/$name.secret"
-    done
-    chown "$service:$service" "$stage/directory.key" "$stage"/*.secret
-    chmod 0600 "$stage/directory.key" "$stage"/*.secret
+    openssl rand -hex 32 > "$stage/admin.secret"
+    chown "$service:$service" "$stage/directory.key" "$stage/admin.secret"
+    chmod 0600 "$stage/directory.key" "$stage/admin.secret"
 
     cat > "$stage/directory.toml" <<EOF
 listen = "0.0.0.0:42001"
-# Uncomment to share the discovery socket for IPv4 hole punching and relay.
-# relay_port = 42001
-# Only with relay_port. All rooms share 16-32768 KiB/s of forwarding capacity.
+# Shared limit for dedicated and in-game hosts, including reconnects (1-16).
+room_limit = 8
+# idle_s = 600
 # relay_kib_s = 32768
-# With relay_port, any compatible client can host code-only rooms (1-16, default 0).
-# guest_rooms = 4
-# Only with guest_rooms above zero. Seconds without a remote player (5-86400).
-# guest_idle_s = 600
 certificate = "directory.pem"
 private_key = "directory.key"
-password_dir = "$state/passwords"
 
 [admin]
 listen = "127.0.0.1:42080"
 token_file = "admin.secret"
-
-[[rooms]]
-name = "imn0"
-alias = "PINE"
-host = "$host"
-port = 42002
-key_file = "imn0.secret"
+code_mode_file = "$state/code-mode"
 EOF
-    for i in 1 2 3; do
-        cat >> "$stage/directory.toml" <<EOF
-
-[[rooms]]
-on_demand = true
-host = "$host"
-port = $((42002 + i))
-key_file = "pool$i.secret"
-lease_file = "$state/pool$i.lease"
-EOF
-    done
     chgrp "$service" "$stage/directory.toml" "$stage/directory.pem"
     chmod 0640 "$stage/directory.toml" "$stage/directory.pem"
-    install -d -o "$service" -g "$service" -m 0700 "$state" "$state/passwords"
-    printf '{}\n' > "$state/passwords/room-passwords.json"
-    chown "$service:$service" "$state/passwords/room-passwords.json"
+    install -d -o "$service" -g "$service" -m 0700 "$state"
     # Publish the initial files together so an interrupted install can be
     # retried without issuing new credentials. No service is running yet.
     mv -T -- "$stage" "$conf"
@@ -177,5 +154,5 @@ if ip=$(getent ahostsv4 "$host" | awk 'NR==1 {print $1}') && [[ -n $ip ]]; then
 else
     echo "Warning: $host has no visible IPv4 record yet. Check Dynamic DNS on the router." >&2
 fi
-echo "Forward UDP 42001 to this Pi and UDP 42002-42005 to Linux. Keep the admin port private."
-echo "IMN0 (PINE) and three pool slots are configured. Start the game servers separately."
+echo "Forward UDP 42001 to this Pi only. Keep the admin port private."
+echo "Run sudo room-directory status to view rooms or adjust the limit."

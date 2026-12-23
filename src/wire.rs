@@ -1,5 +1,4 @@
 //! Fieldwork v2 directory traffic uses ordered frames on bidirectional stream zero.
-use crate::config::{Key, canonical};
 use quinn::{RecvStream, SendStream};
 
 pub type Ticket = [u8; 32];
@@ -24,11 +23,21 @@ pub enum Error {
 }
 
 pub enum Request {
-    Register(Key, bool),
     Host([u8; 32], [u8; 32]),
-    Find(String),
-    Create,
-    Assisted(Option<String>, u8),
+    Find(String, u8),
+}
+
+fn code(bytes: &[u8]) -> Result<String> {
+    let code = std::str::from_utf8(bytes)
+        .map_err(|_| Error::NotFound)?
+        .to_ascii_uppercase();
+    if code.len() == 4
+        && (code.bytes().all(|c| c.is_ascii_uppercase()) || crate::registry::is_imn(&code))
+    {
+        Ok(code)
+    } else {
+        Err(Error::NotFound)
+    }
 }
 
 pub fn request(data: &[u8]) -> Result<(u32, Request)> {
@@ -40,7 +49,6 @@ pub fn request(data: &[u8]) -> Result<(u32, Request)> {
         return Err(Error::Malformed);
     }
     let op = match *kind {
-        8 | 25 => Request::Register(tail.try_into().map_err(|_| Error::Denied)?, *kind == 25),
         31 if tail.len() == 64 => {
             let (fingerprint, resume) = tail.split_at(32);
             if fingerprint == [0; 32] || resume == [0; 32] || fingerprint == resume {
@@ -48,25 +56,19 @@ pub fn request(data: &[u8]) -> Result<(u32, Request)> {
             }
             Request::Host(fingerprint.try_into().unwrap(), resume.try_into().unwrap())
         }
-        10 => Request::Find(canonical(tail).ok_or(Error::NotFound)?),
-        18 if tail.is_empty() => Request::Create,
-        26 | 27 => {
+        10 => Request::Find(code(tail)?, 2),
+        26 => {
             let [mode @ 1..=3, name @ ..] = tail else {
                 return Err(Error::Malformed);
             };
-            let code = match *kind {
-                26 => Some(canonical(name).ok_or(Error::NotFound)?),
-                27 if name.is_empty() => None,
-                _ => return Err(Error::Malformed),
-            };
-            Request::Assisted(code, *mode)
+            Request::Find(code(name)?, (*mode).max(2))
         }
         _ => return Err(Error::Malformed),
     };
     Ok((protocol, op))
 }
 
-// Occupancy drives guest expiry even when the dashboard is disabled.
+// Occupancy drives room expiry even when the dashboard is disabled.
 // A missing path means unsupported, distinct from a supported path with zero clients.
 pub const REQUEST_PATHS: &[u8] = &[22];
 pub const REQUEST_PLAYERS: &[u8] = &[23];
@@ -174,45 +176,25 @@ pub struct Assistance {
 }
 
 impl Assistance {
-    pub fn wrap(self, message: &mut Vec<u8>) {
-        let kind = match message[0] {
-            11 => 28, // OFFER
-            13 => 29, // RESULT
-            19 => 30, // CREATED
-            32 => 32, // Player hosts always use rendezvous, never a supplied address.
-            _ => unreachable!(),
-        };
-        let mut frame = Vec::with_capacity(35 + message.len());
-        frame.extend([kind, self.mode]);
-        frame.extend(self.port.to_be_bytes());
-        frame.extend(self.token);
-        frame.extend(self.probe);
-        frame.extend_from_slice(&message[1..]);
-        *message = frame;
+    fn frame(self, kind: u8, first: &[u8], second: &[u8]) -> Vec<u8> {
+        [
+            &[kind, self.mode][..],
+            &self.port.to_be_bytes(),
+            &self.token,
+            &self.probe,
+            first,
+            second,
+        ]
+        .concat()
     }
 }
 
-pub fn offer(id: u32, ticket: &Ticket, assistance: Option<Assistance>) -> Vec<u8> {
-    let mut result = [&[11][..], &id.to_be_bytes(), ticket].concat();
-    if let Some(route) = assistance {
-        route.wrap(&mut result);
-    }
-    result
+pub fn offer(id: u32, ticket: &Ticket, route: Assistance) -> Vec<u8> {
+    route.frame(28, &id.to_be_bytes(), ticket)
 }
 
-pub fn guest_destination(ticket: &Ticket, fingerprint: &[u8; 32]) -> Vec<u8> {
-    [&[32][..], ticket, fingerprint].concat()
-}
-
-pub fn destination(created: Option<&str>, port: u16, ticket: &Ticket, host: &str) -> Vec<u8> {
-    let mut out = match created {
-        Some(code) => [&[19][..], code.as_bytes()].concat(),
-        None => vec![13],
-    };
-    out.extend(port.to_be_bytes());
-    out.extend(ticket);
-    out.extend(host.as_bytes());
-    out
+pub fn destination(ticket: &Ticket, fingerprint: &[u8; 32], route: Assistance) -> Vec<u8> {
+    route.frame(32, ticket, fingerprint)
 }
 
 pub const CHALLENGE: &[u8] = &[20];
@@ -319,7 +301,7 @@ mod tests {
 
     #[test]
     fn exact_framing_and_canonical_names() {
-        let (id, Request::Find(name)) = request(b"\x0a\x01\x02\x03\x04iMn9").unwrap() else {
+        let (id, Request::Find(name, 2)) = request(b"\x0a\x01\x02\x03\x04iMn9").unwrap() else {
             panic!()
         };
         assert_eq!(id, 0x01020304);
@@ -338,9 +320,15 @@ mod tests {
         ] {
             assert!(request(bad).is_err());
         }
+        for kind in [8, 18, 25, 27] {
+            assert!(request(&[kind, 0, 0, 0, 1]).is_err());
+        }
+        for tag in [8, 25] {
+            assert!(request(&[&[tag, 0, 0, 0, 1][..], &[1; 64]].concat()).is_err());
+        }
         assert!(matches!(
-            request(b"\x12\0\0\0\x07"),
-            Ok((7, Request::Create))
+            request(b"\x1a\0\0\0\x01\x03abcd"),
+            Ok((1, Request::Find(_, 3)))
         ));
         assert!(matches!(
             from_host(&[12, 0, 0, 1, 0, 101]),

@@ -65,6 +65,7 @@ INSTALL_STATUS=4 reject charles@192.168.1.50 "$ddns"
 [[ $(<installed) == "$ddns" && ! -e $(<stage) ]]
 tools/setup-pi.sh "$pi" FIELDWORK.MYNETGEAR.COM >output
 [[ $(<installed) == "$ddns" && ! -e $(<stage) ]]
+grep -Fq "ssh -t $pi 'sudo room-directory status'" output
 grep -Fq "ssh -t $pi sudo cat /etc/room-directory/admin.secret" output
 grep -Fq "127.0.0.1:42080:127.0.0.1:42080 $pi" output
 grep -Fq "http://127.0.0.1:42080" output

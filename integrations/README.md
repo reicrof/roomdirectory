@@ -1,73 +1,34 @@
-# Crosswind named rooms
+# Crosswind with RoomDirectory
 
-The Rust directory runs independently of Fieldwork. Stock Crosswind can use
-a four-letter or four-digit alias such as `ABCD` or `0123`. Apply
-[fieldwork-names.patch](fieldwork-names.patch) to clients that need to type
-`CHARLES`, `imn0` or other names outside the stock format. Apply it to a
-dedicated server to display those names as well.
+Build a current Fieldwork checkout with `make arena`. Use the same game
+protocol on all machines. The Pi supplies discovery and relay service.
+Each host runs its own game and registers on demand.
 
-**Password-capable Fieldwork builds already support names.** Skip this
-legacy patch on those builds. The patch alone only supports open rooms.
-For protected rooms, build `make arena` in the updated Fieldwork checkout.
-Use the separate Rust directory for password administration. Current clients
-prompt only when required and use their existing session credential to resume.
-
-## Build in a separate checkout
-
-These commands assume sibling `RoomDirectory` and `Fieldwork` repositories,
-the Fieldwork build dependencies and a local copy of commit `294e9c7` from
-`codex/room-hosting`. Start in `RoomDirectory`.
+From the Fieldwork checkout, point at the Pi's public certificate.
 
 ```sh
-cargo build --release --locked
-git clone --no-checkout ../Fieldwork ../Fieldwork-names
-cd ../Fieldwork-names
-git checkout --detach 294e9c7
-if [ -d ../Fieldwork/.sdk ]; then ln -s ../Fieldwork/.sdk .sdk; fi
-make -j4 arena
-cp build/debug/arena build/debug/arena-stock
-git apply --check ../RoomDirectory/integrations/fieldwork-names.patch
-git apply ../RoomDirectory/integrations/fieldwork-names.patch
-make -j4 arena
-make test-net-guard test-net-directory
-python3 ../RoomDirectory/tests/fieldwork.py ../RoomDirectory/target/release/room-directory \
-    build/debug/arena-stock build/debug/arena
+build/debug/arena --directory fieldwork.mynetgear.com --ca directory.pem
 ```
 
-The last command starts temporary loopback services and headless bots. It
-uses its own test certificates. To run the broader Fieldwork suite, use
-`make test-network`.
+- **Tab** hosts and plays in one process. Up to 15 guests can join.
+- **F2** launches a dedicated child server and joins it over localhost.
+  Closing the parent ends this match.
+- Add `--server` for an independent headless host with up to 16 seats.
+  Wait for `ROOM` followed by a code. The equivalent explicit flags are
+  `--host --server`.
+- Enter the code and press **Enter** to join. Add `--code IMN0` to skip
+  entry, substituting the actual invitation. For an automated client
+  use `--bot --code IMN0 --seconds 10`. Codes are case-insensitive.
 
-## Join a room
+For local DNS or NAT loopback issues, use `--directory 192.168.1.35
+--directory-name fieldwork.mynetgear.com` with your Pi's address.
+Use only the public trust bundle here. The Pi needs no game executable,
+host key file or list of game servers. `--create` and configured server
+keys belong to the separate C directory included in Fieldwork.
 
-With a registered host online, replace the directory host and CA bundle
-below. The bundle must cover both the directory and the game host.
+## Integration tests
 
-```sh
-build/debug/arena --directory rooms.example.org --ca roots.pem --code CHARLES
-build/debug/arena --directory rooms.example.org --ca roots.pem --room imn0
-```
-
-`--room` and `--code` are equivalent. Omit both to type a name in the menu.
-Use Backspace to edit and Enter to join. Names contain 3–24 ASCII letters
-or digits. Letters become uppercase and leading zeros are preserved.
-Space and `--create` still request a generated four-letter code on directories
-that provide room creation.
-
-## Host and protocol details
-
-Set the room's `name` in the [directory configuration](../README.md). The
-game host still registers with `FW_ROOM_KEY`. When an `alias` is configured,
-the host displays that alias for stock compatibility. Otherwise the patched
-host displays the full name. Clients display the name or alias they entered.
-
-`FIND` carries byte 10, the existing four-byte big-endian game protocol,
-then the uppercase name. `LISTED` carries byte 9 and the uppercase name or
-alias. Each name occupies the remaining 3–24 bytes of its message without
-a length prefix or terminator. Registration, tickets, lookup results and
-on-demand creation retain their original formats.
-
-Native integrations can use `fw_net_room_name(session)` for the full name.
-The pointer is valid until the next update or disconnect. The public
-`fw_net_stats_t` layout is unchanged. Its `code` field stays empty for
-names that do not fit the four-character format.
+In RoomDirectory, run `cargo build --release --locked` then use the
+[loopback checks](../README.md#build-and-test). Pass the path to the
+current Fieldwork `arena` executable. Tests create temporary certificates,
+start independent hosts and bots and do not contact the Pi.

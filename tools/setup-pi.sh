@@ -53,7 +53,9 @@ ssh -T -- "$pi" "cd $stage && cat > $archive &&
 ssh -t -- "$pi" "cd $stage/$name && sudo ./install-pi.sh $ddns"
 
 cat <<EOF
-Read the dashboard token in a private terminal
+Open the live terminal dashboard
+  ssh -t $pi 'sudo room-directory status'
+For the web dashboard, read the token in a private terminal
   ssh -t $pi sudo cat /etc/room-directory/admin.secret
 Keep this tunnel running while using the dashboard
   ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:42080:127.0.0.1:42080 $pi

@@ -1,6 +1,9 @@
-"""Run headless Fieldwork matches against the standalone directory on loopback."""
+"""Run a real headless match without the admin panel, plus shared loopback helpers."""
 import argparse
-from contextlib import ExitStack
+from collections import Counter
+from contextlib import ExitStack, closing, contextmanager
+from http.client import HTTPConnection
+import json
 import os
 from pathlib import Path
 import re
@@ -9,6 +12,8 @@ import select
 import socket
 import subprocess
 import tempfile
+import threading
+import time
 
 
 HOST = "127.0.0.1"
@@ -23,6 +28,8 @@ def stop(process):
             process.kill()
             process.wait()
     process.stdout.close()
+    if process.stderr:
+        process.stderr.close()
 
 
 def expect(process, pattern):
@@ -35,153 +42,228 @@ def expect(process, pattern):
     return match
 
 
-def check(directory, arena, named, root, stack):
-    cert, key = root / "cert.pem", root / "key.pem"
-    subprocess.run([
-        "openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
-        "-nodes", "-days", "1", "-subj", "/CN=localhost",
-        "-addext", f"subjectAltName=DNS:localhost,IP:{HOST}", "-keyout", key, "-out", cert,
-    ], check=True, timeout=10)
+def finish(child, resumes=0):
+    out, err = child.communicate(timeout=14)
+    stats = {k: int(v) for k, v in re.findall(r"(\w+)=(\d+)", out.decode())}
+    assert not child.returncode and stats.get("ticks") and stats["reconnects"] == resumes, (child.args, out, err)
+    return stats
 
-    # Keep each UDP port reserved until its listener starts.
-    def reserve():
-        sock = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
-        sock.bind((HOST, 0))
+
+def parser(description):
+    cli = argparse.ArgumentParser(description=description)
+    cli.add_argument("directory", type=Path)
+    cli.add_argument("arena", type=Path)
+    return cli
+
+
+@contextmanager
+def run(args, **options):
+    os.umask(0o077)
+    with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+        yield Match(args, Path(tmp).resolve(), stack, **options)
+
+
+class Match:
+    def __init__(self, args, root, stack, *, admin=True, split=False, limit=2, idle=None, persist_codes=False):
+        self.directory, self.arena = args.directory.resolve(), args.arena.resolve()
+        self.root, self.stack = root, stack
+        # Each game starts without inherited Fieldwork credentials or launch flags.
+        self.env = {key: value for key, value in os.environ.items() if not key.startswith("FW_")}
+        cert = root / "directory.pem"
+        subprocess.run([
+            "openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+            "-nodes", "-days", "1", "-subj", "/CN=directory.test",
+            "-addext", "subjectAltName=DNS:directory.test", "-keyout", root / "directory.key", "-out", cert,
+        ], check=True, timeout=10)
+
+        udp, self.port = self.reserve()
+        self.discovery = [self.arena, "--directory", HOST, "--directory-port", str(self.port),
+                          "--directory-name", "directory.test", "--ca", cert]
+        listeners = [udp]
+        config = f"""listen = '{HOST}:{self.port}'
+room_limit = {limit}
+certificate = 'directory.pem'
+private_key = 'directory.key'
+"""
+        self.relay_port = self.port
+        if split:
+            relay, self.relay_port = self.reserve()
+            listeners.append(relay)
+            config += f"relay_port = {self.relay_port}\n"
+        if idle is not None:
+            config += f"idle_s = {idle}\n"
+        if admin:
+            tcp, self.admin_port = self.reserve(kind=socket.SOCK_STREAM)
+            listeners.append(tcp)
+            self.token = secrets.token_hex(32)
+            (root / "admin.secret").write_text(self.token + "\n")
+            config += f"""[admin]
+listen = '{HOST}:{self.admin_port}'
+token_file = 'admin.secret'
+"""
+            if persist_codes:
+                config += "code_mode_file = 'codes'\n"
+        self.config = root / "directory.toml"
+        self.config.write_text(config)
+        for sock in listeners:
+            sock.close()
+        self.launch()
+        if admin:
+            initial = self.status()
+            assert not initial["rooms"] and initial["passwords_enabled"]
+            assert initial["hosting"] == dict(enabled=True, limit=limit, active=0, reserved=0)
+
+    def reserve(self, addr=HOST, port=0, kind=socket.SOCK_DGRAM):
+        sock = self.stack.enter_context(socket.socket(socket.AF_INET, kind))
+        sock.bind((addr, port))
         return sock, sock.getsockname()[1]
 
-    listener, port = reserve()
-    config = root / "directory.toml"
-    config.write_text(f"listen = '{HOST}:{port}'\ncertificate = '{cert}'\nprivate_key = '{key}'\n")
+    def forward(self, addr=HOST, port=0, target=None):
+        """Forward one client's UDP traffic until the test blocks it."""
+        sock, local_port = self.reserve(addr, port)
+        blocked, done = threading.Event(), threading.Event()
+        server = (HOST, target or self.port)
+        sock.settimeout(.1)
 
-    def room(options=""):
-        sock, port = reserve()
-        secret = secrets.token_hex(32)
-        path = root / f"{port}.key"
-        path.write_text(secret + "\n")
-        with config.open("a") as out:
-            out.write(f"\n[[rooms]]\nhost = '{HOST}'\nport = {port}\nkey_file = '{path}'\n{options}\n")
-        return sock, port, secret
+        def pump():
+            client = None
+            while not done.is_set():
+                try:
+                    packet, peer = sock.recvfrom(65535)
+                except socket.timeout:
+                    continue
+                if blocked.is_set():
+                    continue
+                if peer == server:
+                    if client:
+                        sock.sendto(packet, client)
+                else:
+                    client = peer
+                    sock.sendto(packet, server)
 
-    fixed = room("name = 'CHARLES'\nalias = 'ABCD'")
-    automatic = room()
-    pool = room("on_demand = true")
-    if named:
-        mixed = room("name = 'imn0'")
+        worker = threading.Thread(target=pump)
+        worker.start()
+        self.stack.callback(worker.join)
+        self.stack.callback(done.set)
+        return blocked, local_port
 
-    discovery = ["--ca", cert, "--directory", HOST, "--directory-port", str(port)]
+    def remote(self):
+        """Use a second non-public address, so the directory cannot offer a punch candidate."""
+        addr = "127.0.0.2"
+        blocked, _ = self.forward(addr, self.port)
+        if self.relay_port != self.port:
+            blocked, _ = self.forward(addr, self.relay_port, self.relay_port)
+        return blocked, ("--directory", addr)
 
-    def start(*args, secret=None):
-        env = dict(os.environ, FW_ROOM_KEY=secret) if secret else None
-        process = subprocess.Popen(args, cwd=root, env=env, stdout=subprocess.PIPE, bufsize=0)
-        stack.callback(stop, process)
-        return process
+    def launch(self):
+        self.service = self.start([self.directory, self.config])
+        expect(self.service, "DIRECTORY READY.*")
 
-    def host(slot, seconds=60, executable=arena):
-        sock, port, secret = slot
-        sock.close()
-        server = start(executable, "--server", "--bind", HOST, "--port", str(port), "--cert", cert,
-                       "--key", key, *discovery, "--seconds", str(seconds), secret=secret)
-        expect(server, f"LISTEN {port}")
-        return server
+    def start(self, args, *, password=None, stderr=None):
+        env = self.env if password is None else dict(self.env, FW_ROOM_PASSWORD=password)
+        child = subprocess.Popen(args, cwd=self.root, env=env, stdout=subprocess.PIPE, stderr=stderr, bufsize=0)
+        self.stack.callback(stop, child)
+        return child
 
-    def bot(*args, client=arena):
-        return start(client, "--bot", *discovery, *args, "--seconds", "1")
+    def game(self, *args, seconds=60, **options):
+        return self.start([*self.discovery, *args, "--seconds", str(seconds)], **options)
 
-    def refused(reason, *args, client=arena):
-        result = subprocess.run([client, "--bot", *discovery, *args, "--seconds", "3"],
-                                cwd=root, capture_output=True, text=True, timeout=8)
-        if not result.returncode or reason not in result.stderr or "PLAYER " in result.stdout:
-            raise AssertionError((reason, result))
+    def refused(self, reason, *args, password=None):
+        child = self.game("--bot", *args, password=password, stderr=subprocess.PIPE, seconds=3)
+        out, err = child.communicate(timeout=8)
+        assert password is None or password.encode() not in out + err
+        assert child.returncode and reason.lower().encode() in err.lower(), (reason, out, err)
+        assert b"ROOM " not in out and b"PLAYER " not in out, out
 
-    def join(server, code, player=1, client=arena):
-        guest = bot("--code", code, client=client)
-        expect(guest, f"PLAYER {player} joined")
-        expect(server, f"JOIN {player}")
-        return guest
+    def join(self, host, code, seat, *args, seconds=6, password=None):
+        child = self.game("--bot", "--code", code.lower(), *args, seconds=seconds, password=password)
+        joined = int(expect(child, r"PLAYER (\d+) joined")[1])
+        assert seat is None or joined == seat, (seat, joined)
+        if host is not None:
+            expect(host, f"JOIN {joined}")
+        return child
 
-    def finish(*bots):
-        for child in bots:
-            out, _ = child.communicate(timeout=8)
-            if child.returncode or not re.search(rb"(?m)^STATS ticks=[1-9]\d* ", out):
-                raise AssertionError((child.args, child.returncode, out))
+    def status(self, path="/api/status", *, body=None, status=200, auth=True, origin=None):
+        headers = {"Authorization": "Bearer " + (self.token if auth is True else auth)} if auth else {}
+        if body is not None:
+            headers.update({"Origin": origin or f"http://{HOST}:{self.admin_port}", "Content-Type": "application/json"})
+            body = json.dumps(body)
+        with closing(HTTPConnection(HOST, self.admin_port, timeout=5)) as conn:
+            conn.request("GET" if body is None else "POST", path, body, headers)
+            response = conn.getresponse()
+            data = response.read()
+        assert response.status == status, (path, status, response.status)
+        assert "no-store" in response.getheader("Cache-Control", "")
+        assert response.getheader("X-Content-Type-Options") == "nosniff"
+        assert self.token.encode() not in data and self.token not in str(response.headers)
+        assert b"argon2" not in data
+        if not path.startswith("/api/"):
+            assert "frame-ancestors 'none'" in response.getheader("Content-Security-Policy", "")
+            assert data.strip()
+        elif status == 200:
+            assert response.headers.get_content_type() == "application/json"
+            return json.loads(data)
+        elif status == 401:
+            assert response.getheader("WWW-Authenticate") == "Bearer"
+            assert b'"rooms"' not in data
 
-    subprocess.run([directory, "--check", config], check=True, timeout=10)
-    listener.close()
-    service = start(directory, config)
-    expect(service, "DIRECTORY READY.*")
-    refused("Room code not found", "--code", "ABCD")
+    def change(self, state, action, *, status=200, auth=True, origin=None, **fields):
+        body = dict(instance=state["instance"], revision=state["revision"], **fields)
+        return self.status("/api/" + action, body=body, status=status, auth=auth, origin=origin)
 
-    # An idle pool server receives its code only when a creator arrives.
-    waiting = host(pool)
-    random_host = host(automatic)
-    assigned = expect(random_host, r"ROOM ([A-Z]{4})")[1]
-    first = host(fixed, seconds=3)
-    expect(first, "ROOM ABCD")
-    guests = [join(first, "abcd"), join(random_host, assigned.lower())]
-    if named:
-        guests.append(join(first, "cHaRlEs", 2, named))
-        mixed_host = host(mixed, executable=named)
-        expect(mixed_host, "ROOM IMN0")
-        guests.append(join(mixed_host, "ImN0", 1, named))
-        for digit in range(1, 10):
-            refused("Room code not found", "--code", f"IMN{digit}", client=named)
-    finish(*guests)
+    def wait_for(self, description, ready, timeout=8):
+        deadline = time.monotonic() + timeout
+        while True:
+            state = self.status()
+            if ready(state):
+                return state
+            if time.monotonic() >= deadline:
+                raise TimeoutError((description, state["hosting"], state["rooms"], state["paths"]))
+            time.sleep(.15)
 
-    if select.select([waiting.stdout], [], [], 0)[0]:
-        raise AssertionError(f"Unexpected output before CREATE: {waiting.stdout.readline()!r}")
-    creator = bot("--create")
-    code = expect(creator, r"ROOM ([A-Z]{4})")[1]
-    expect(waiting, f"ROOM {code}")
-    expect(creator, "PLAYER 1 joined")
-    expect(waiting, "JOIN 1")
-    finish(creator, join(waiting, code.lower(), 2))
-    refused("Service busy", "--create")
+    def verify(self, expected, timeout=6, *, joins=None):
+        """Match all rooms and reported peer routes, optionally including RTTs and cumulative joins."""
+        if joins is not None:
+            totals = Counter(path for group in expected.values() for path in group.values())
+            counts = {path: dict(active=totals[path], joins=joins.get(path, 0)) for path in ("direct", "punch", "relay")}
 
-    if first.wait(timeout=6):
-        raise AssertionError("First named host failed")
-    refused("Room code not found", "--code", "ABCD")
-    if named:
-        refused("Room code not found", "--code", "CHARLES", client=named)
-    restarted = host(fixed)
-    expect(restarted, "ROOM ABCD")
-    finish(join(restarted, "charles", client=named) if named else join(restarted, "ABCD"))
-    # Loss of discovery does not end a running game. On reconnect, an
-    # on-demand host must keep its invitation, never accept another CREATE.
-    stop(service)
-    if named:
-        # Configure the other nine after proving that they stay unavailable
-        # by default. Each now has its own secret and destination.
-        additional = [(i, room(f"name = 'imn{i}'")) for i in range(1, 10)]
-    service = start(directory, config)
-    expect(service, "DIRECTORY READY.*")
-    expect(waiting, f"ROOM {code}")
-    refused("Service busy", "--create")
-    returning = bot("--code", code)
-    expect(returning, r"PLAYER [0-9]+ joined")
-    finish(returning)
-    print("PASS  On-demand code retained across a directory restart")
-    print("PASS  Fieldwork aliases, generated codes, CREATE, offline lookup and host restart")
-    if named:
-        print("PASS  Named joins for CHARLES and imn0, unassigned IMN1 through IMN9 unavailable")
-        expect(mixed_host, "ROOM IMN0")
-        servers = [(i, host(slot, executable=named)) for i, slot in additional]
-        for i, server in servers:
-            expect(server, f"ROOM IMN{i}")
-        guests = [join(server, f"imn{i}", client=named) for i, server in servers]
-        last = bot("--code", "imn0", client=named)
-        expect(last, r"PLAYER [0-9]+ joined")
-        expect(mixed_host, r"JOIN [0-9]+")
-        finish(last, *guests)
-        print("PASS  IMN0 through IMN9 simultaneously routed to ten distinct dedicated servers")
+        def ready(state):
+            rooms = state["rooms"]
+            if any(not r["online"] or r["players"] is None for r in rooms):
+                return False
+            actual = {r["name"]: {p["peer"]: p["path"] for p in r["players"]} for r in rooms}
+            if expected != actual or len(rooms) != len(expected):
+                return False
+            if joins is None:
+                return True
+            if state["paths"] != dict(counts, reporting=len(expected)):
+                return False
+            return all(isinstance(p["ping_ms"], (float, int)) and p["ping_ms"] >= 0
+                       for r in rooms for p in r["players"])
+
+        state = self.wait_for(expected, ready, timeout)
+        hosting = state["hosting"]
+        assert hosting["active"] == len(expected) and hosting["reserved"] == 0
+        ids = {r["id"] for r in state["rooms"]}
+        assert len(ids) == len(expected) and all(i > 0 for i in ids)
+        return state
+
+
+def check(match):
+    match.refused("Room code not found", "--code", "IMN0")
+    server = match.game("--server", "--bind", HOST, stderr=subprocess.PIPE)
+    code = expect(server, r"ROOM ([A-Z]{4})")[1]
+    match.refused("Service busy", "--host")
+    # A reporting host must keep a busy game alive without an admin dashboard.
+    player = match.join(server, code, 1, "--route", "relay", seconds=7)
+    assert finish(player)["rx"]
+    out, err = server.communicate(timeout=11)
+    assert server.returncode and b"Room expired after inactivity" in err, (out, err)
+    match.refused("Room code not found", "--code", code)
+    print("PASS  Without admin, a relay player kept the room open until the game went idle")
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("directory", type=Path)
-    parser.add_argument("arena", type=Path)
-    parser.add_argument("named", nargs="?", type=Path, help="arena built with named room support")
-    args = parser.parse_args()
-    os.umask(0o077)
-    with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
-        check(args.directory.resolve(), args.arena.resolve(), args.named and args.named.resolve(),
-              Path(tmp).resolve(), stack)
+    args = parser(__doc__).parse_args()
+    with run(args, admin=False, limit=1, idle=5) as match:
+        check(match)

@@ -39,7 +39,7 @@
 </header>
 
 <main id="login">
-  <form id="unlock" class="card">
+  <form id="unlock">
     <svg class="key"><use href="#key"/></svg>
     <h1>Directory access</h1>
     <p>Enter the admin token for this directory.</p>
@@ -52,17 +52,59 @@
 </main>
 
 <main id="dashboard" class="wrap" hidden>
-  <div class="title">
-    <h1>Overview</h1>
-    <div><span id="mode"></span><button id="global"></button></div>
-  </div>
   <div class="notice" hidden id="offline" role="alert">Connection lost. Showing the last update. Retrying…</div>
-  <div class="notice maintenance" hidden id="maintenance">New admissions paused. Current matches continue.</div>
+  <div class="notice" hidden id="maintenance">New admissions paused. Current matches continue.</div>
+  <section class="rooms" aria-labelledby="rooms-title">
+    <div class="section-head">
+      <h1 id="rooms-title">Rooms <span id="count"></span></h1>
+      <div class="tools">
+        <label class="search"><svg><use href="#look"/></svg><input id="search" type="search" placeholder="Find room code" aria-label="Find room code"></label>
+        <select id="filter" aria-label="Filter rooms"><option value="all">All rooms</option><option value="online">Online</option><option value="reconnecting">Reconnecting</option><option value="paused">Paused</option><option value="protected">Protected</option></select>
+      </div>
+      <div class="codes">
+        <label title="Existing rooms keep their codes"><input type="checkbox" id="random-codes" aria-describedby="next-code">Randomly generated codes</label>
+        <div id="next-code" aria-live="polite"></div>
+      </div>
+    </div>
+    <table id="room-table" aria-labelledby="rooms-title">
+      <thead><tr>
+        <th>Code</th><th>Status</th>
+        <th title="Confirmed game connections">Players</th>
+        <th title="Directory to host round trip and last heartbeat">Host RTT</th>
+        <th>Tickets</th><th>Password</th><th>Controls</th>
+      </tr></thead>
+      <tbody id="rows"></tbody>
+    </table>
+    <div class="empty" hidden id="no-rooms">
+      <strong id="empty-title"></strong>
+      <p id="empty-detail"></p>
+    </div>
+    <div class="band">
+      <span id="room-summary"></span>
+      <span id="admission-status"></span><button id="global"></button>
+    </div>
+  </section>
   <div class="workspace">
     <div class="left">
-      <section class="card report" aria-label="Admission statistics">
+      <section class="settings" aria-label="Directory settings">
+        <div class="section-head">
+          <div>
+            <h2>Directory limits</h2>
+            <p id="limits-summary"></p>
+          </div>
+          <button id="edit-limits"><svg><use href="#sliders"/></svg>Edit limits</button>
+        </div>
+        <div class="section-head">
+          <div>
+            <h2>Room creation <span id="hosting-status" class="badge"></span></h2>
+            <p id="hosting-count"></p>
+          </div>
+          <button id="hosting"></button>
+        </div>
+      </section>
+      <section class="report" aria-label="Admission statistics">
         <div class="summary">
-          <div><span>Hosts online</span><strong id="online-count"></strong></div>
+          <div><span>Rooms online</span><strong id="online-count"></strong></div>
           <div><span>Tickets issued</span><strong id="issued"></strong></div>
           <div><span>Requests denied</span><strong id="denied"></strong></div>
           <div><span>Rooms created</span><strong id="created"></strong></div>
@@ -74,48 +116,8 @@
         </div>
         <canvas id="chart" height="156" role="img" aria-label="Issued and denied requests over time"></canvas>
       </section>
-      <section class="card paths" aria-labelledby="paths-title">
-        <div class="section-head">
-          <h2 id="paths-title">Client connections</h2>
-          <span id="reporting"></span>
-        </div>
-        <div class="path-counts">
-          <div data-path="direct"><h3>Direct QUIC</h3><p></p></div>
-          <div data-path="punch"><h3>UDP hole punch</h3><p></p></div>
-          <div data-path="relay"><h3>Active relay</h3><p></p></div>
-        </div>
-        <p class="footnote">Successful joins since directory startup exclude resumed sessions.</p>
-      </section>
-      <section class="card rooms">
-        <div class="section-head" id="limits" hidden>
-          <div>
-            <h2>Directory limits</h2>
-            <p id="limits-summary"></p>
-          </div>
-          <button id="edit-limits"><svg><use href="#sliders"/></svg>Edit limits</button>
-        </div>
-        <div class="section-head" id="guest-hosting" hidden>
-          <div>
-            <h2>Player hosting <span id="hosting-status" class="badge"></span></h2>
-            <p id="hosting-count"></p>
-          </div>
-          <button id="hosting"></button>
-        </div>
-        <div class="section-head">
-          <h2>Rooms <span id="count"></span></h2>
-          <div class="tools">
-            <label class="search"><svg><use href="#look"/></svg><input id="search" type="search" placeholder="Find room or host" aria-label="Find room or host"></label>
-            <select id="filter" aria-label="Filter rooms"><option value="all">All rooms</option><option value="online">Online</option><option value="offline">Offline</option><option value="paused">Paused</option><option value="protected" id="protected-filter">Protected</option><option value="guest" id="guest-filter" hidden>Player hosts</option><option value="reserved">IMN codes</option></select>
-          </div>
-        </div>
-        <div class="table-wrap">
-          <table><thead><tr><th>Room</th><th>Host</th><th>Status</th><th title="Directory to host round trip and last heartbeat">Host RTT</th><th>Tickets</th><th id="password-header">Password</th><th>Controls</th></tr></thead><tbody id="rows"></tbody></table>
-          <p class="empty" hidden id="no-rooms">No rooms match these filters.</p>
-        </div>
-        <p id="password-hint" class="footnote" hidden>To enable room passwords, initialize a private <code>room-passwords.json</code> file, set the top-level <code>password_dir</code> to its folder and restart RoomDirectory.</p>
-      </section>
     </div>
-    <aside class="card stream">
+    <aside class="stream">
       <div class="section-head">
         <h2><svg><use href="#pulse"/></svg>Activity</h2>
         <select id="event-filter" aria-label="Filter activity"><option value="all">All events</option><option value="hosts">Hosts</option><option value="issued">Issued</option><option value="denied">Denied</option><option value="control">Controls</option></select>
@@ -125,21 +127,26 @@
       <div class="footnote"><span id="feed-count"></span><span>Local time</span></div>
     </aside>
   </div>
-  <footer><span id="counters"></span><span>Hosts report connections separately from tickets issued.</span></footer>
+  <footer><span id="counters"></span><span>Player counts exclude local hosts and reserved seats.</span></footer>
 </main>
 <dialog id="limits-dialog" aria-labelledby="limits-title">
   <form id="limits-form" method="dialog" autocomplete="off">
     <h2 id="limits-title"><svg><use href="#sliders"/></svg>Edit directory limits</h2>
     <p>Changes take effect immediately. Restarting the directory restores the limits from the TOML file.</p>
     <div>
+      <label for="room-limit">Room limit</label>
+      <input id="room-limit" type="number" inputmode="numeric" min="1" max="16" step="1" required aria-describedby="room-limit-help">
+      <small id="room-limit-help">1–16 rooms. The limit must cover all online and reconnecting rooms.</small>
+    </div>
+    <div>
       <label for="relay-kib-s">Relay bandwidth (KiB/s)</label>
       <input id="relay-kib-s" type="number" inputmode="numeric" min="16" max="32768" step="1" required aria-describedby="relay-help">
       <small id="relay-help">16–32,768 KiB/s shared across all relayed connections. Lower rates can disrupt active games.</small>
     </div>
     <div>
-      <label for="guest-idle-s">Empty room timeout (seconds)</label>
-      <input id="guest-idle-s" type="number" inputmode="numeric" min="5" max="86400" step="1" required aria-describedby="idle-help">
-      <small id="idle-help">5–86,400 seconds. Player-hosted rooms expire after this long without a remote player. The host doesn’t count.</small>
+      <label for="idle-s">Empty room timeout (seconds)</label>
+      <input id="idle-s" type="number" inputmode="numeric" min="5" max="86400" step="1" required aria-describedby="idle-help">
+      <small id="idle-help">5–86,400 seconds. Rooms expire after this long without a remote player.</small>
     </div>
     <div class="buttons">
       <button type="button" id="cancel-limits">Cancel</button>
@@ -150,7 +157,7 @@
 <dialog id="password-dialog" aria-labelledby="password-title">
   <form id="password-form" method="dialog" autocomplete="off">
     <h2><svg><use href="#lock"/></svg><span id="password-title"></span></h2>
-    <p id="password-scope"></p>
+    <p>Players need this password to join. It survives a host reconnect and expires when the room ends.</p>
     <div class="password-label">
       <label for="password">New password</label>
       <button type="button" id="generate-password"><svg><use href="#key"/></svg>Generate</button>

@@ -5,12 +5,13 @@ mod config;
 mod limit;
 mod registry;
 mod relay;
+mod status;
 mod wire;
 
 use anyhow::{Context, Result, bail};
 use config::Config;
 use quinn::{Connection, Endpoint, RecvStream, SendStream, ServerConfig, TransportConfig, rustls};
-use registry::{Command, Directory, Registration, Registry};
+use registry::{Directory, Registration, Registry};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use std::{
     collections::HashMap,
@@ -81,12 +82,8 @@ async fn host(
     let mut expiry = Instant::now() + HEARTBEAT;
     // Bound the initial writes even before the heartbeat loop starts.
     timeout(REQUEST_TIMEOUT, async {
-        if let Some(name) = &reg.listed {
-            wire::send(&mut tx, &wire::listed(name)).await?;
-        }
-        if reg.wants_paths() {
-            wire::send(&mut tx, wire::REQUEST_PATHS).await?;
-        }
+        wire::send(&mut tx, &wire::listed(&reg.code)).await?;
+        wire::send(&mut tx, wire::REQUEST_PATHS).await?;
         if reg.wants_players() {
             wire::send(&mut tx, wire::REQUEST_PLAYERS).await?;
         }
@@ -114,22 +111,18 @@ async fn host(
                 biased;
                 _ = sleep_until(expiry) => return Err(Error::Expired),
                 packet = &mut read => break packet?,
-                cmd = reg.commands.recv() => {
-                    let message = match cmd.ok_or(Error::Expired)? {
-                        Command::Announce(name) => wire::listed(&name),
-                        Command::Offer(offer,reply) => {
-                            pending.retain(|_,tx| !tx.is_closed());
-                            if reply.is_closed() {continue;}
-                            if pending.len() >= CONNECTIONS || offers >= 64 {
-                                let _ = reply.send(Err(Error::Busy));
-                                continue;
-                            }
-                            offers += 1;
-                            serial = serial.checked_add(1).ok_or(Error::Expired)?;
-                            pending.insert(serial,reply);
-                            wire::offer(serial,&offer.ticket, offer.assistance)
-                        }
-                    };
+                request = reg.offers.recv() => {
+                    let offer = request.ok_or(Error::Expired)?;
+                    pending.retain(|_,tx| !tx.is_closed());
+                    if offer.reply.is_closed() {continue;}
+                    if pending.len() >= CONNECTIONS || offers >= 64 {
+                        let _ = offer.reply.send(Err(Error::Busy));
+                        continue;
+                    }
+                    offers += 1;
+                    serial = serial.checked_add(1).ok_or(Error::Expired)?;
+                    pending.insert(serial,offer.reply);
+                    let message = wire::offer(serial,&offer.ticket,offer.assistance);
                     tokio::time::timeout_at(expiry,wire::send(&mut tx,&message)).await
                         .map_err(|_| Error::Expired)??;
                 }
@@ -156,32 +149,17 @@ async fn host(
     }
 }
 
-fn peer_ip(conn: &Connection, dir: &Directory) -> wire::Result<std::net::Ipv4Addr> {
-    match conn.remote_address().ip() {
-        std::net::IpAddr::V4(ip) if dir.borrow().relay.is_some() => Ok(ip),
-        _ => Err(Error::Unavailable),
-    }
-}
-
 async fn serve_host(
     conn: &Connection,
     mut reg: Registration,
     tx: SendStream,
     rx: RecvStream,
 ) -> wire::Result<()> {
-    let deadline = reg.guest_deadline();
     let mut end = reg.end.clone();
     let result = tokio::select! {
         biased;
         _ = end.changed() => return Err(end.borrow().unwrap_or(Error::Expired)),
-        result = async {
-            let serving = host(conn, &mut reg, tx, rx);
-            if let Some(deadline) = deadline {
-                tokio::time::timeout_at(deadline.into(), serving).await.unwrap_or(Err(Error::HostExpired))
-            } else {
-                serving.await
-            }
-        } => result,
+        result = host(conn, &mut reg, tx, rx) => result,
     };
     if matches!(conn.close_reason(), Some(quinn::ConnectionError::ApplicationClosed(reason)) if reason.error_code == 100u32.into())
     {
@@ -199,51 +177,28 @@ async fn session(conn: &Connection, dir: Directory) -> wire::Result<()> {
     let (mut tx, mut rx, protocol, op) = timeout(REQUEST_TIMEOUT, first)
         .await
         .map_err(|_| Error::Expired)??;
-    let (name, mode) = match op {
-        Request::Find(name) => (Some(name), 0),
-        Request::Create => (None, 0),
-        Request::Assisted(name, mode) => (name, mode),
-        Request::Register(key, assisted) => {
-            let endpoint = if assisted {
-                Some(peer_ip(conn, &dir)?)
-            } else {
-                None
-            };
-            let reg = Registry::register(&dir, protocol, &key)
-                .inspect_err(|_| dir.borrow_mut().refused_host())?;
-            reg.set_endpoint(endpoint);
-            return serve_host(conn, reg, tx, rx).await;
-        }
+    let (code, mode) = match op {
+        Request::Find(code, mode) => (code, mode),
         Request::Host(fingerprint, resume) => {
-            if dir.borrow().relay.is_none() {
-                return Err(Error::HostingDisabled);
-            }
-            let ip = peer_ip(conn, &dir)?;
-            let reg = Registry::register_guest(&dir, protocol, ip.into(), fingerprint, resume)
+            let std::net::IpAddr::V4(ip) = conn.remote_address().ip() else {
+                return Err(Error::Unavailable);
+            };
+            let reg = Registry::register(&dir, protocol, ip, fingerprint, resume)
                 .inspect_err(|_| dir.borrow_mut().refused_host())?;
-            reg.set_endpoint(Some(ip));
             return serve_host(conn, reg, tx, rx).await;
         }
     };
-    let mut route =
-        Registry::route_for(&dir, protocol, name.as_deref(), mode).inspect_err(|&e| {
-            dir.borrow_mut().rejected(name.as_deref(), e);
-        })?;
-    let index = route.index;
+    let mut route = Registry::route(&dir, protocol, &code, mode)
+        .inspect_err(|&e| dir.borrow_mut().rejected(&code, e))?;
+    let id = route.id;
     let admit = async {
         route
             .authenticate(&mut tx, &mut rx, conn.remote_address().ip())
             .await?;
         timeout(REQUEST_TIMEOUT, async {
-            let mut allocation = route.allocate(conn.remote_address().ip())?;
-            let mut result = route.admit().await?;
-            if let Some(pair) = &allocation {
-                pair.client.wrap(&mut result);
-            }
+            let (result, mut allocation) = route.admit(conn.remote_address().ip()).await?;
             wire::send(&mut tx, &result).await?;
-            if let Some(pair) = &mut allocation {
-                pair.commit();
-            }
+            allocation.commit();
             Ok(())
         })
         .await
@@ -254,8 +209,7 @@ async fn session(conn: &Connection, dir: Directory) -> wire::Result<()> {
         _ = conn.closed() => Err(Error::Expired),
         sent = admit => sent,
     };
-    dir.borrow_mut()
-        .admission_for(index, name.as_deref(), result);
+    dir.borrow_mut().admission(Some(id), result);
     result?;
     // Closing QUIC immediately can discard RESULT before the peer has read it.
     // The native client closes discovery as soon as it starts dialing the game.
@@ -275,7 +229,7 @@ async fn serve(endpoint: Endpoint, dir: Directory) -> Result<()> {
         tokio::select! {
             _ = term.recv() => break,
             _ = interrupt.recv() => break,
-            _ = reap.tick() => dir.borrow_mut().expire_guests(std::time::Instant::now()),
+            _ = reap.tick() => dir.borrow_mut().expire_rooms(std::time::Instant::now()),
             Some(done) = jobs.join_next(), if !jobs.is_empty() => { done?; },
             incoming = endpoint.accept() => {
                 let incoming = incoming.context("QUIC listener stopped unexpectedly")?;
@@ -311,8 +265,9 @@ async fn serve(endpoint: Endpoint, dir: Directory) -> Result<()> {
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     let args: Vec<_> = env::args_os().skip(1).collect();
-    let usage = "usage: room-directory [--check] CONFIG.toml";
+    let usage = "usage: room-directory [--check] CONFIG.toml\n       room-directory status [--once] [CONFIG.toml]";
     let (check, path) = match args.as_slice() {
+        [cmd, rest @ ..] if cmd == "status" => return status::run(rest).await,
         [arg] if arg == "--help" || arg == "-h" => {
             println!("{usage}");
             return Ok(());
@@ -323,49 +278,34 @@ async fn main() -> Result<()> {
     };
     let config = Config::load(Path::new(path))?;
     let server = transport(&config)?;
-    let dir = Registry::new(config.rooms);
-    dir.borrow_mut().enable_guests(config.guest_rooms);
-    dir.borrow_mut().set_guest_timeout(config.guest_idle_s);
-    if let Some(path) = config.password_dir {
-        dir.borrow_mut().enable_passwords(&path)?;
+    let relay = relay::Relay::new(config.relay_port);
+    if !relay.set_limit_kib_s(config.relay_kib_s) {
+        bail!("invalid relay bandwidth limit");
+    }
+    let dir = Registry::new(config.room_limit, config.idle_s, relay.clone());
+    if let Some(path) = config
+        .admin
+        .as_ref()
+        .and_then(|a| a.code_mode_file.as_ref())
+    {
+        dir.borrow_mut().load_code_mode(path)?;
     }
     if check {
-        println!(
-            "Configuration OK ({} hosts, IMN0 through IMN9 reserved)",
-            dir.borrow().room_count()
-        );
+        println!("Configuration OK (up to {} rooms)", config.room_limit);
         return Ok(());
     }
     let tasks = LocalSet::new();
-    let mut shared = None;
-    if let Some(port) = config.relay_port {
-        let addr = std::net::SocketAddr::new(config.listen.ip(), port);
-        let relay = relay::Relay::new(port);
-        if !relay.set_limit_kib_s(config.relay_kib_s) {
-            bail!("invalid relay bandwidth limit");
-        }
-        dir.borrow_mut().relay = Some(relay.clone());
-        if addr == config.listen {
-            shared = Some(relay);
-        } else {
-            let socket = tokio::net::UdpSocket::bind(addr)
-                .await
-                .context("cannot bind UDP rendezvous and relay")?;
-            let directory = dir.clone();
-            tasks.spawn_local(async move {
-                if let Err(error) = relay.serve(socket).await {
-                    directory.borrow_mut().relay = None;
-                    eprintln!("UDP relay stopped ({error})");
-                }
-            });
-        }
-        eprintln!("UDP rendezvous and relay on {addr}");
-    }
-    let endpoint = match shared {
-        Some(relay) => relay.shared_server(server, config.listen),
-        None => Endpoint::server(server, config.listen),
-    }
-    .context("cannot bind QUIC listener")?;
+    let addr = std::net::SocketAddr::new(config.listen.ip(), config.relay_port);
+    let (endpoint, separate) = if addr == config.listen {
+        (relay.clone().shared_server(server, config.listen), None)
+    } else {
+        let socket = tokio::net::UdpSocket::bind(addr)
+            .await
+            .context("cannot bind UDP rendezvous and relay")?;
+        (Endpoint::server(server, config.listen), Some(socket))
+    };
+    let endpoint = endpoint.context("cannot bind QUIC listener")?;
+    eprintln!("UDP rendezvous and relay on {addr}");
     if let Some(panel) = config.admin {
         let listener = tokio::net::TcpListener::bind(panel.listen)
             .await
@@ -381,7 +321,18 @@ async fn main() -> Result<()> {
             }
         });
     }
-    tasks.run_until(serve(endpoint, dir)).await
+    tasks
+        .run_until(async move {
+            if let Some(socket) = separate {
+                tokio::select! {
+                    res=serve(endpoint,dir)=>res,
+                    res=relay.serve(socket)=>res.context("UDP relay stopped"),
+                }
+            } else {
+                serve(endpoint, dir).await
+            }
+        })
+        .await
 }
 
 #[tokio::test]
@@ -391,7 +342,7 @@ async fn closed_listener_stops_the_directory() {
     endpoint.close(100u32.into(), b"");
     let result = timeout(
         Duration::from_secs(1),
-        serve(endpoint, Registry::new(vec![])),
+        serve(endpoint, registry::test_directory(8)),
     )
     .await
     .expect("a closed listener must not leave the service running");
