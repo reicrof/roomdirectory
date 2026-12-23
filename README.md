@@ -204,23 +204,23 @@ by omitting `--check`. The check reads the configuration, keys and certificate
 chain without binding the socket. It does not check public reachability.
 
 The integration tests run real Crosswind processes on loopback with temporary
-certificates. They require Python 3, OpenSSL and a [built arena](integrations/README.md).
+certificates. They require Python 3, OpenSSL and a [Foundry build](integrations/README.md).
 The web test uses Node, Playwright and Chromium.
 
 ```sh
 rd=target/release/room-directory
-arena=/path/to/arena
+foundry=/path/to/Fieldwork/build/release/foundry
 cargo test --locked -- --include-ignored
 ./tests/admin.sh
 node tests/admin_ui.js
 python3 -B tests/status.py "$rd"
-python3 -B tests/automatic_codes.py "$rd" "$arena"
-python3 -B tests/fieldwork.py "$rd" "$arena"
-python3 -B tests/hosting.py "$rd" "$arena" --dedicated
-python3 -B tests/hosting.py "$rd" "$arena" --controls
-python3 -B tests/hosting.py "$rd" "$arena" --outage
-python3 -B tests/admin.py "$rd" "$arena" --controls
-python3 -B tests/admin.py "$rd" "$arena" --passwords --paths
-python3 -B tests/routes.py "$rd" "$arena" --shared-port --outage --full
-python3 -B tests/routes.py "$rd" "$arena"
+python3 -B tests/automatic_codes.py "$rd" "$foundry"
+python3 -B tests/fieldwork.py "$rd" "$foundry"
+python3 -B tests/hosting.py "$rd" "$foundry" --dedicated
+python3 -B tests/hosting.py "$rd" "$foundry" --controls
+python3 -B tests/hosting.py "$rd" "$foundry" --outage
+python3 -B tests/admin.py "$rd" "$foundry" --controls
+python3 -B tests/admin.py "$rd" "$foundry" --passwords --paths
+python3 -B tests/routes.py "$rd" "$foundry" --shared-port --outage --full
+python3 -B tests/routes.py "$rd" "$foundry"
 ```

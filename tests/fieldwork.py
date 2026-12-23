@@ -52,7 +52,7 @@ def finish(child, resumes=0):
 def parser(description):
     cli = argparse.ArgumentParser(description=description)
     cli.add_argument("directory", type=Path)
-    cli.add_argument("arena", type=Path)
+    cli.add_argument("foundry", type=Path)
     return cli
 
 
@@ -65,7 +65,7 @@ def run(args, **options):
 
 class Match:
     def __init__(self, args, root, stack, *, admin=True, split=False, limit=2, idle=None, persist_codes=False):
-        self.directory, self.arena = args.directory.resolve(), args.arena.resolve()
+        self.directory = args.directory.resolve()
         self.root, self.stack = root, stack
         # Each game starts without inherited Fieldwork credentials or launch flags.
         self.env = {key: value for key, value in os.environ.items() if not key.startswith("FW_")}
@@ -77,7 +77,8 @@ class Match:
         ], check=True, timeout=10)
 
         udp, self.port = self.reserve()
-        self.discovery = [self.arena, "--directory", HOST, "--directory-port", str(self.port),
+        self.discovery = [args.foundry.resolve(), "--multiplayer", "--directory", HOST,
+                          "--directory-port", str(self.port),
                           "--directory-name", "directory.test", "--ca", cert]
         listeners = [udp]
         config = f"""listen = '{HOST}:{self.port}'

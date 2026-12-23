@@ -1,13 +1,13 @@
 # Crosswind with RoomDirectory
 
-Build a current Fieldwork checkout with `make arena`. Use the same game
+Build a current Fieldwork checkout with `make all`. Use the same game
 protocol on all machines. The Pi supplies discovery and relay service.
 Each host runs its own game and registers on demand.
 
 From the Fieldwork checkout, point at the Pi's public certificate.
 
 ```sh
-build/debug/arena --directory fieldwork.mynetgear.com --ca directory.pem
+build/debug/foundry --multiplayer --directory fieldwork.mynetgear.com --ca directory.pem
 ```
 
 - **Tab** hosts and plays in one process. Up to 15 guests can join.
@@ -30,5 +30,5 @@ keys belong to the separate C directory included in Fieldwork.
 
 In RoomDirectory, run `cargo build --release --locked` then use the
 [loopback checks](../README.md#build-and-test). Pass the path to the
-current Fieldwork `arena` executable. Tests create temporary certificates,
+Fieldwork `foundry` executable. The tests add `--multiplayer`, create temporary certificates,
 start independent hosts and bots and do not contact the Pi.
