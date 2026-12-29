@@ -72,7 +72,9 @@ pub fn request(data: &[u8]) -> Result<(u32, Request)> {
 // A missing path means unsupported, distinct from a supported path with zero clients.
 pub const REQUEST_PATHS: &[u8] = &[22];
 pub const REQUEST_PLAYERS: &[u8] = &[23];
-const MAX_PLAYERS: u8 = 16; // Fieldwork seats per game server.
+// Validate the wire envelope independently of the game's configured seats.
+// One bit in Fieldwork's 64-bit participant mask is reserved for the host.
+pub(crate) const MAX_REPORTED_PLAYERS: u8 = (u64::BITS - 1) as u8;
 pub const PATH_NAMES: [&str; 3] = ["direct", "punch", "relay"];
 pub type Paths = [Option<PathSample>; PATH_NAMES.len()];
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -86,7 +88,7 @@ fn paths(mask: u8, mut data: &[u8]) -> Result<Paths> {
         return Err(Error::Malformed);
     }
     let mut report = [None; PATH_NAMES.len()];
-    let mut remaining = MAX_PLAYERS;
+    let mut remaining = MAX_REPORTED_PLAYERS;
     for (i, path) in report.iter_mut().enumerate() {
         if mask & (1 << i) != 0 {
             let (sample, rest) = data.split_first_chunk::<5>().ok_or(Error::Malformed)?;
@@ -114,7 +116,7 @@ pub struct Player {
 
 fn players(data: &[u8]) -> Result<Vec<Player>> {
     let (records, tail) = data.as_chunks::<7>();
-    if !tail.is_empty() || records.len() > usize::from(MAX_PLAYERS) {
+    if !tail.is_empty() || records.len() > usize::from(MAX_REPORTED_PLAYERS) {
         return Err(Error::Malformed);
     }
     let mut report = Vec::with_capacity(records.len());
@@ -200,8 +202,8 @@ pub fn destination(ticket: &Ticket, fingerprint: &[u8; 32], route: Assistance) -
 pub const CHALLENGE: &[u8] = &[20];
 pub const MAX_PASSWORD: usize = 128;
 
-// The largest player report (1 + 16 * 7) fits in the password response
-// limit. Each message parser still enforces its own exact field limits.
+// Player reports and password responses share the framed stream. Each
+// parser still enforces its own field limits.
 pub async fn receive(stream: &mut RecvStream) -> Result<Vec<u8>> {
     let mut header = [0; 2];
     stream
@@ -209,7 +211,7 @@ pub async fn receive(stream: &mut RecvStream) -> Result<Vec<u8>> {
         .await
         .map_err(|_| Error::Malformed)?;
     let size = u16::from_be_bytes(header) as usize;
-    if !(1..=1 + MAX_PASSWORD).contains(&size) {
+    if !(1..=1 + MAX_PASSWORD.max(usize::from(MAX_REPORTED_PLAYERS) * 7)).contains(&size) {
         return Err(Error::Malformed);
     }
     let mut frame = vec![0; size];
@@ -257,12 +259,13 @@ mod tests {
         };
         assert_eq!((punch.active, punch.joins), (13, 258));
         assert_eq!((relay.active, relay.joins), (3, 5));
+        assert!(from_host(&[14, 5, 16, 0, 0, 0, 0, 16, 0, 0, 0, 0]).is_ok());
         for invalid in [
             &[14, 0][..],
             &[14, 8, 0, 0, 0, 0, 0],
             &[14, 3, 0, 0, 0, 0, 0],
             &[14, 1, 0, 0, 0, 0, 0, 0],
-            &[14, 5, 16, 0, 0, 0, 0, 1, 0, 0, 0, 0],
+            &[14, 5, MAX_REPORTED_PLAYERS, 0, 0, 0, 0, 1, 0, 0, 0, 0],
         ] {
             assert!(matches!(from_host(invalid), Err(Error::Malformed)));
         }
@@ -272,13 +275,13 @@ mod tests {
     fn player_frames_are_bounded_and_unambiguous() {
         assert!(matches!(from_host(&[24]), Ok(FromHost::Players(p)) if p.is_empty()));
         let mut frame = vec![24];
-        for peer in 1..=16 {
+        for peer in 1..=MAX_REPORTED_PLAYERS {
             frame.extend([1, 2, 3, peer, peer % 3, 1, 2]);
         }
         let FromHost::Players(list) = from_host(&frame).unwrap() else {
             panic!()
         };
-        assert_eq!(list.len(), 16);
+        assert_eq!(list.len(), usize::from(MAX_REPORTED_PLAYERS));
         assert_eq!(
             list[0],
             Player {
@@ -287,7 +290,7 @@ mod tests {
                 ping_tenths: Some(258)
             }
         );
-        frame.extend([1, 2, 3, 17, 0, 0, 0]);
+        frame.extend([1, 2, 3, MAX_REPORTED_PLAYERS + 1, 0, 0, 0]);
         for invalid in [
             frame.as_slice(),
             &[24, 1, 2, 3, 4, 0, 1],

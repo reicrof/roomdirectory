@@ -210,18 +210,18 @@ code if you want a private match. Keep the admin token private.
 ## Connect a Linux game host
 
 Copy the public certificate from an installer-managed Pi. In a directory
-containing your current Foundry executable, run
+containing your current Concourse executable, run
 
 ```sh
 scp charles@directory.local:/usr/local/share/room-directory/directory.pem .
-./foundry --multiplayer --directory fieldwork.mynetgear.com --ca directory.pem
+./concourse --multiplayer --directory fieldwork.mynetgear.com --ca directory.pem
 ```
 
 Press **Tab** to host in-game or **F2** to launch a dedicated server and
 join over localhost. For an independent server run
 
 ```sh
-./foundry --multiplayer --server --directory fieldwork.mynetgear.com --ca directory.pem
+./concourse --multiplayer --server --directory fieldwork.mynetgear.com --ca directory.pem
 ```
 
 Share the assigned code. Other players run the first game command, type the

@@ -2,8 +2,8 @@
 from fieldwork import HOST, expect, finish, parser, run
 
 
-def server(match):
-    child = match.game("--host", "--server", "--bind", HOST)
+def server(match, seconds=60):
+    child = match.game("--host", "--server", "--bind", HOST, seconds=seconds)
     return child, expect(child, r"ROOM ([A-Z]{4})")[1]
 
 
@@ -43,20 +43,18 @@ def outage(match):
 
 
 def full(match):
-    host, code = server(match)
-    clients = [match.join(host, code, seat, "--route", "relay", seconds=11) for seat in range(1, 17)]
-    match.refused("Room full", "--code", code)
-    match.verify({code: {seat: "relay" for seat in range(1, 17)}}, joins={"relay": 16})
-    for player in clients:
-        finish(player)
-    match.verify({code: {}}, joins={"relay": 16})
-    print("PASS  All 16 seats relayed through one game socket")
+    seats = match.capacity()
+    host, code = server(match, seconds=match.fill_seconds(seats) + 8)
+    for player in match.fill(host, code, seats):
+        finish(player, timeout=match.fill_seconds(seats))
+    match.verify({code: {}}, joins={"relay": seats})
+    print(f"PASS  All {seats} seats relayed through one game socket")
 
 
 if __name__ == "__main__":
     cli = parser(__doc__)
     cli.add_argument("--outage", action="store_true", help="Also test fallback/resume using 127.0.0.2")
-    cli.add_argument("--full", action="store_true", help="Also relay 16 simultaneous players")
+    cli.add_argument("--full", action="store_true", help="Also fill every game seat via relay")
     cli.add_argument("--shared-port", action="store_true", help="Share one UDP port for QUIC and relay")
     args = cli.parse_args()
     scenarios = [mixed]

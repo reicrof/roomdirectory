@@ -42,8 +42,8 @@ def expect(process, pattern):
     return match
 
 
-def finish(child, resumes=0):
-    out, err = child.communicate(timeout=14)
+def finish(child, resumes=0, *, timeout=14):
+    out, err = child.communicate(timeout=timeout)
     stats = {k: int(v) for k, v in re.findall(r"(\w+)=(\d+)", out.decode())}
     assert not child.returncode and stats.get("ticks") and stats["reconnects"] == resumes, (child.args, out, err)
     return stats
@@ -52,7 +52,7 @@ def finish(child, resumes=0):
 def parser(description):
     cli = argparse.ArgumentParser(description=description)
     cli.add_argument("directory", type=Path)
-    cli.add_argument("foundry", type=Path)
+    cli.add_argument("concourse", type=Path)
     return cli
 
 
@@ -77,7 +77,8 @@ class Match:
         ], check=True, timeout=10)
 
         udp, self.port = self.reserve()
-        self.discovery = [args.foundry.resolve(), "--multiplayer", "--directory", HOST,
+        self.game_command = [args.concourse.resolve(), "--multiplayer"]
+        self.discovery = [*self.game_command, "--directory", HOST,
                           "--directory-port", str(self.port),
                           "--directory-name", "directory.test", "--ca", cert]
         listeners = [udp]
@@ -161,7 +162,12 @@ token_file = 'admin.secret'
         expect(self.service, "DIRECTORY READY.*")
 
     def start(self, args, *, password=None, stderr=None):
-        env = self.env if password is None else dict(self.env, FW_ROOM_PASSWORD=password)
+        env = self.env.copy()
+        if password is not None:
+            env["FW_ROOM_PASSWORD"] = password
+        if args[0] == self.game_command[0]:
+            # Concurrent hosts must never contend for the same replay store.
+            env["FW_REPLAY_PREFIX"] = str(self.root / ("match-" + secrets.token_hex(8)))
         child = subprocess.Popen(args, cwd=self.root, env=env, stdout=subprocess.PIPE, stderr=stderr, bufsize=0)
         self.stack.callback(stop, child)
         return child
@@ -175,6 +181,28 @@ token_file = 'admin.secret'
         assert password is None or password.encode() not in out + err
         assert child.returncode and reason.lower().encode() in err.lower(), (reason, out, err)
         assert b"ROOM " not in out and b"PLAYER " not in out, out
+
+    def capacity(self):
+        return int(subprocess.check_output([*self.game_command, "--max-players"],
+                                           cwd=self.root, env=self.env, timeout=10))
+
+    def fill(self, host, code, guests, *args):
+        # The listing, joins and overflow check all use one IP. Split the
+        # attempts across the directory's 10-second rate-limit windows.
+        clients = []
+        deadline = time.monotonic() + self.fill_seconds(guests)
+        for i in range(guests):
+            if i and i % 30 == 0:
+                time.sleep(10.5)
+            seconds = max(8, int(deadline - time.monotonic()))
+            clients.append(self.join(host, code, i + 1, *args, "--route", "relay", seconds=seconds))
+        self.verify({code: {c: "relay" for c in range(1, guests + 1)}}, joins={"relay": guests})
+        self.refused("Room full", "--code", code)
+        return clients
+
+    @staticmethod
+    def fill_seconds(guests):
+        return 12 + guests // 2 + 11 * ((guests - 1) // 30)
 
     def join(self, host, code, seat, *args, seconds=6, password=None):
         child = self.game("--bot", "--code", code.lower(), *args, seconds=seconds, password=password)

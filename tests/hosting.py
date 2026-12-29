@@ -118,16 +118,14 @@ def controls(match):
 
 
 def full(match):
-    host = match.game("--host", "--bot", "--duel", seconds=12)
+    guests = match.capacity() - 1
+    host = match.game("--host", "--bot", "--duel", seconds=match.fill_seconds(guests) + 5)
     code = expect(host, r"ROOM ([A-Z]{4})")[1]
-    clients = [match.join(host, code, seat, "--duel", "--route", "relay") for seat in range(1, 16)]
-    match.refused("Room full", "--code", code)
-    match.verify({code: {seat: "relay" for seat in range(1, 16)}})
-    for client in clients:
-        assert finish(client)["rx"]
+    for client in match.fill(host, code, guests, "--duel"):
+        assert finish(client, timeout=match.fill_seconds(guests))["rx"]
     stats = finish(host)
-    assert stats["peak"] == stats["joins"] == 15
-    print("PASS  Local player plus fifteen guests, sixteenth guest refused")
+    assert stats["peak"] == stats["joins"] == guests
+    print(f"PASS  Local player plus {guests} guests, extra guest refused")
 
 
 def outage(match):
@@ -205,7 +203,7 @@ if __name__ == "__main__":
     cases = cli.add_mutually_exclusive_group()
     cli.set_defaults(scenario=mixed)
     cases.add_argument("--full", action="store_const", dest="scenario", const=full,
-                       help="Play with fifteen relayed guests")
+                       help="Fill the playing host with relayed guests")
     cases.add_argument("--outage", action="store_const", dest="scenario", const=outage,
                        help="Test disconnect and resume")
     cases.add_argument("--controls", action="store_const", dest="scenario", const=controls,

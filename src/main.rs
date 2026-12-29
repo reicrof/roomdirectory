@@ -28,7 +28,7 @@ use tokio::{
 };
 use wire::{Error, FromHost, Request};
 
-const CONNECTIONS: usize = 48;
+const CONNECTIONS: usize = config::MAX_ROOMS + wire::MAX_REPORTED_PLAYERS as usize;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const HEARTBEAT: Duration = Duration::from_secs(8);
 

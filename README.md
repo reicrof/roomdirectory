@@ -70,6 +70,12 @@ resume token on the first bidirectional stream. A client looks up a code
 with a matching protocol. The directory sends a fresh single-use ticket
 to the host, then returns the ticket and the host fingerprint to the client
 after confirmation. The server checks expiry, capacity and ticket use.
+Fieldwork sets the playable seat count with `FW_NET_PLAYERS` in
+`src/fieldwork/players.h`. The directory accepts reports across the whole
+64-bit participant mask, with one bit reserved for the local host. The relay
+also allows 16 extra routes per room for pending joins and departing
+clients, subject to the shared 512-route limit. Changing the game capacity
+within this range does not require rebuilding the directory.
 
 The directory uses observed UDP endpoints to offer a hole punch when both
 public endpoints qualify. A failed or unavailable punch uses the relay.
@@ -77,7 +83,10 @@ A LAN client joining by code can therefore report Relay. The default
 aggregate relay budget is 32,768 KiB/s, adjustable via `relay_kib_s`.
 An explicit `relay_port` can separate relay and discovery if needed.
 
-One Tokio event loop handles up to 48 concurrent control sessions. The
+The control connection budget covers one host for each room plus one full
+party of incoming players. The directory can hold a full party at password
+prompts. It checks at most two passwords concurrently and limits answers
+to 16 per source address per ten seconds. The
 service requires QUIC address validation and allows 32 connection attempts
 per ten seconds per source IPv4 address. Requests and ticket offers have
 five-second deadlines. Eight seconds without a heartbeat signals host loss.
@@ -204,23 +213,24 @@ by omitting `--check`. The check reads the configuration, keys and certificate
 chain without binding the socket. It does not check public reachability.
 
 The integration tests run real Crosswind processes on loopback with temporary
-certificates. They require Python 3, OpenSSL and a [Foundry build](integrations/README.md).
+certificates. They require Python 3, OpenSSL and a [Concourse build](integrations/README.md).
 The web test uses Node, Playwright and Chromium.
 
 ```sh
 rd=target/release/room-directory
-foundry=/path/to/Fieldwork/build/release/foundry
+concourse=/path/to/Fieldwork/zig-out/test/bin/concourse
 cargo test --locked -- --include-ignored
 ./tests/admin.sh
 node tests/admin_ui.js
 python3 -B tests/status.py "$rd"
-python3 -B tests/automatic_codes.py "$rd" "$foundry"
-python3 -B tests/fieldwork.py "$rd" "$foundry"
-python3 -B tests/hosting.py "$rd" "$foundry" --dedicated
-python3 -B tests/hosting.py "$rd" "$foundry" --controls
-python3 -B tests/hosting.py "$rd" "$foundry" --outage
-python3 -B tests/admin.py "$rd" "$foundry" --controls
-python3 -B tests/admin.py "$rd" "$foundry" --passwords --paths
-python3 -B tests/routes.py "$rd" "$foundry" --shared-port --outage --full
-python3 -B tests/routes.py "$rd" "$foundry"
+python3 -B tests/automatic_codes.py "$rd" "$concourse"
+python3 -B tests/fieldwork.py "$rd" "$concourse"
+python3 -B tests/hosting.py "$rd" "$concourse" --dedicated
+python3 -B tests/hosting.py "$rd" "$concourse" --full
+python3 -B tests/hosting.py "$rd" "$concourse" --controls
+python3 -B tests/hosting.py "$rd" "$concourse" --outage
+python3 -B tests/admin.py "$rd" "$concourse" --controls
+python3 -B tests/admin.py "$rd" "$concourse" --passwords --paths
+python3 -B tests/routes.py "$rd" "$concourse" --shared-port --outage --full
+python3 -B tests/routes.py "$rd" "$concourse"
 ```

@@ -30,7 +30,9 @@ impl Default for Checks {
     fn default() -> Self {
         Self {
             attempts: Attempts::default(),
-            prompts: Arc::new(Semaphore::new(16)),
+            // A full party can wait at the prompt. Answer rate and concurrent
+            // password checks have their own, independent limits.
+            prompts: Arc::new(Semaphore::new(usize::from(wire::MAX_REPORTED_PLAYERS))),
             workers: Arc::new(Semaphore::new(2)),
         }
     }

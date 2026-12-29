@@ -17,7 +17,9 @@ const HEADER: usize = 4 + 16;
 const MAX_PACKET: usize = HEADER + 1430;
 const SETUP: Duration = Duration::from_secs(15);
 const IDLE: Duration = Duration::from_secs(90);
-const PER_ROOM: usize = 32;
+// Keep the existing 16 spare routes for offers in flight and retiring
+// connections. Even a full room needs to let the host answer a new offer.
+const PER_ROOM: usize = crate::wire::MAX_REPORTED_PLAYERS as usize + 16;
 const TOTAL: usize = 512;
 const BATCH: usize = 1024;
 pub const DEFAULT_RELAY_KIB_S: u32 = 32 * 1024;
